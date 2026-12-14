@@ -8,19 +8,28 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.util.Base64;
 import android.util.Log;
+import android.view.KeyEvent;
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
+import me.hyunseob.droidpod.vd.ShizukuBridge;
+import me.hyunseob.droidpod.vd.VdUserService;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -36,7 +45,8 @@ final class RpcDispatcher {
     /** Where the RPC handler puts the calling client's id among an action's parameters. */
     static final String PARAM_CALLER_ID = "_caller_id";
     private static final Set<String> MUTATING = new HashSet<>(Arrays.asList(
-            "click", "type", "scroll", "global_action", "open_app", "open_url", "reply_notification"));
+            "click", "type", "scroll", "global_action", "open_app", "open_url", "reply_notification",
+            "virtual_display_start", "virtual_display_stop"));
     private static final Set<String> OVERLAY_ACTIONS = new HashSet<>(Arrays.asList(
             "get_tree", "screenshot", "wait", "click", "type", "scroll", "global_action", "open_app", "open_url"));
 
@@ -77,9 +87,11 @@ final class RpcDispatcher {
      */
     JSONObject dispatch(String action, JSONObject p, long deadline, String callerName, long leaseTtlMs) {
         boolean mutating = MUTATING.contains(action);
-        boolean showOverlay = OVERLAY_ACTIONS.contains(action);
+        boolean showOverlay = OVERLAY_ACTIONS.contains(action) && !isVirtualDisplayRequest(p);
         PhoneAccessibilityService ax = showOverlay ? PhoneAccessibilityService.instance : null;
         // A read can carry the previous control's full TTL. Never renew from the read path.
+        // Virtual display requests operate off-screen, so showOverlay is false (ax == null)
+        // and they never acquire ControlScreenHold on the physical display.
         ControlScreenHold hold = ax == null || !mutating || leaseTtlMs <= 0
                 || ("global_action".equals(action) && "wake".equalsIgnoreCase(p.optString("action")))
                 ? null : ax.screenHold;
@@ -176,7 +188,7 @@ final class RpcDispatcher {
     private JSONObject failure(BridgeException e, JSONObject p, boolean mutating) {
         JSONObject out = e.toJson(mutating);
         PhoneAccessibilityService ax = PhoneAccessibilityService.instance;
-        if (!p.optBoolean("return_tree", true)) {
+        if (!p.optBoolean("return_tree", true) || isVirtualDisplayRequest(p)) {
             out.remove("screen");
         } else if (e.attachScreen && ax != null && !out.has("screen")) {
             try {
@@ -268,6 +280,12 @@ final class RpcDispatcher {
             case "reply_notification":
                 return p.optString("message").length() + " chars"
                         + (p.has("operation_id") ? " op=" + shorten(p.optString("operation_id")) : "");
+            case "virtual_display_start": {
+                String pkg = p.optString("package", "").trim();
+                return pkg.isEmpty() ? "vd start" : "vd start " + shorten(pkg);
+            }
+            case "virtual_display_stop":
+                return "vd stop";
             default:
                 return action;
         }
@@ -285,7 +303,11 @@ final class RpcDispatcher {
             PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
             KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
             BridgeService.refreshPowerAndDataState(ctx);
-            boolean accessibilityEnabled = ax != null;
+            boolean accessibilityEnabled = PhoneAccessibilityService.isConnected();
+            if (BridgeState.get().accessibilityConnected != accessibilityEnabled) {
+                final boolean connectedSnapshot = accessibilityEnabled;
+                BridgeState.update(bs -> bs.accessibilityConnected = connectedSnapshot);
+            }
             boolean notifListenerEnabled = NotificationBridgeService.instance != null;
             boolean batteryOptIgnored = pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
             boolean postNotifsGranted = postNotificationsGranted();
@@ -301,6 +323,11 @@ final class RpcDispatcher {
             out.put("network_mode", Prefs.networkMode(ctx));
             out.put("mcp_url", st.mcpUrl);
             out.put("accessibility_enabled", accessibilityEnabled);
+            out.put("accessibility_connected", accessibilityEnabled);
+            if (!accessibilityEnabled && st.accessibilityDisconnectedAt > 0L) {
+                out.put("accessibility_disconnected_at", st.accessibilityDisconnectedAt);
+            }
+            out.put("wake_lock_held", st.wakeLockHeld);
             out.put("notification_listener_enabled", notifListenerEnabled);
             out.put("battery_optimization_ignored", batteryOptIgnored);
             out.put("power_save_mode", st.powerSaveMode);
@@ -344,6 +371,16 @@ final class RpcDispatcher {
             return openUrl(p);
         }
 
+        if ("virtual_display_status".equals(action)) {
+            return virtualDisplayStatus();
+        }
+        if ("virtual_display_start".equals(action)) {
+            return virtualDisplayStart(p);
+        }
+        if ("virtual_display_stop".equals(action)) {
+            return virtualDisplayStop();
+        }
+
         if ("get_notifications".equals(action) || "reply_notification".equals(action)) {
             boolean reply = "reply_notification".equals(action);
             NotificationBridgeService ns = NotificationBridgeService.instance;
@@ -357,6 +394,20 @@ final class RpcDispatcher {
                     p.optString("package_filter", ""),
                     p.optInt("limit", 30),
                     p.optBoolean("only_replyable", false));
+        }
+
+        // Virtual display routing for display_id != 0 (-1 = active VD, >0 = explicit VD id).
+        // Omitted or 0 falls straight through to the untouched real-screen path below.
+        if ("screenshot".equals(action) || "click".equals(action) || "scroll".equals(action)
+                || "global_action".equals(action) || "get_tree".equals(action)) {
+            int displayId = parseDisplayId(p, MUTATING.contains(action));
+            if (displayId != 0) {
+                if ("screenshot".equals(action)) return vdScreenshot(p, displayId);
+                if ("click".equals(action)) return vdClick(p, displayId);
+                if ("scroll".equals(action)) return vdScroll(p, displayId);
+                if ("global_action".equals(action)) return vdGlobalAction(p, displayId);
+                return vdGetTree(p, displayId);
+            }
         }
 
         if (ax == null) {
@@ -580,5 +631,542 @@ final class RpcDispatcher {
             issues.put(new JSONObject().put("code", issue.code).put("user_action", issue.userAction));
         }
         return issues;
+    }
+
+    // ---------------------------------------------------------------- virtual display RPCs
+
+    private static boolean isVirtualDisplayRequest(JSONObject p) {
+        if (p == null || !p.has("display_id") || p.isNull("display_id")) return false;
+        Object raw = p.opt("display_id");
+        if (raw instanceof Number) {
+            return ((Number) raw).doubleValue() != 0.0;
+        }
+        return true;
+    }
+
+    private static boolean isOwnPackage(String pkg) {
+        return BridgeService.PACKAGE.equals(pkg) || "me.hyunseob.droidpod".equals(pkg);
+    }
+
+    private static int parseDisplayId(JSONObject p, boolean mutating) throws BridgeException {
+        if (p == null || !p.has("display_id") || p.isNull("display_id")) {
+            return 0;
+        }
+        Object raw = p.opt("display_id");
+        if (!(raw instanceof Number)) {
+            String msg = "display_id must be an integer (0=real screen, -1=active virtual display, or positive display_id).";
+            throw mutating ? BridgeException.notSent("invalid_args", msg) : BridgeException.failed("invalid_args", msg);
+        }
+        double d = ((Number) raw).doubleValue();
+        int v = ((Number) raw).intValue();
+        if (d != (double) v || v < -1) {
+            String msg = "display_id must be 0 (real screen), -1 (active virtual display), or a positive display_id.";
+            throw mutating ? BridgeException.notSent("invalid_args", msg) : BridgeException.failed("invalid_args", msg);
+        }
+        return v;
+    }
+
+    private static Integer optIntStrict(JSONObject p, String key) {
+        if (p == null || !p.has(key) || p.isNull(key)) return null;
+        Object raw = p.opt(key);
+        if (raw instanceof Number) return ((Number) raw).intValue();
+        return null;
+    }
+
+    private static String optStringTrim(JSONObject p, String key) {
+        if (p == null || !p.has(key) || p.isNull(key)) return null;
+        String s = p.optString(key, "").trim();
+        return s.isEmpty() ? null : s;
+    }
+
+    private BridgeException shizukuFailureException(ShizukuBridge.State st, boolean mutating) {
+        ShizukuBridge.Status status = st == null ? ShizukuBridge.Status.NOT_RUNNING : st.status;
+        String detail = st == null ? "" : st.detail;
+        String code;
+        String msg;
+        switch (status) {
+            case NOT_RUNNING:
+                code = "shizuku_not_running";
+                msg = "Shizuku service is not running on the phone.";
+                break;
+            case UNSUPPORTED_VERSION:
+                code = "shizuku_unsupported";
+                msg = detail.isEmpty() ? "Shizuku v11 or newer is required." : detail;
+                break;
+            case UNAUTHORIZED:
+                code = "shizuku_unauthorized";
+                msg = "DroidPod is not authorized in Shizuku. Grant Shizuku permission in DroidPod or Shizuku.";
+                break;
+            case ERROR:
+                code = "shizuku_error";
+                msg = detail.isEmpty() ? "Shizuku UserService failed to connect." : "Shizuku UserService error: " + detail;
+                break;
+            default:
+                code = "shizuku_not_bound";
+                msg = "Shizuku UserService is not connected.";
+                break;
+        }
+        return mutating ? BridgeException.notSent(code, msg) : BridgeException.failed(code, msg);
+    }
+
+    private boolean isRealScreenLocked() {
+        KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+        return km != null && km.isKeyguardLocked();
+    }
+
+    private void requireUnlockedForVd(boolean mutating, String actionDesc) throws BridgeException {
+        if (isRealScreenLocked()) {
+            String msg = "The phone is locked. Unlock the phone before " + actionDesc + ".";
+            BridgeException ex = mutating
+                    ? BridgeException.notSent("device_locked", msg)
+                    : BridgeException.failed("device_locked", msg);
+            ex.put("real_screen_locked", true);
+            throw ex;
+        }
+    }
+
+    private void checkVirtualDisplayPackageGuard(ShizukuBridge.VdState vd, boolean alsoOwnUi) throws BridgeException {
+        if (vd == null) return;
+        String blocked = VdPolicy.blockedSensitivePackage(
+                Prefs.sensitiveGuardEnabled(ctx), vd.topPackage, vd.launchedPackage);
+        if (blocked != null) {
+            throw BridgeException.blockedApp(blocked);
+        }
+        String pkg = VdPolicy.effectivePackage(vd.topPackage, vd.launchedPackage);
+        if (alsoOwnUi && !pkg.isEmpty() && isOwnPackage(pkg)) {
+            throw BridgeException.guarded("protected_ui",
+                    "DroidPod's own UI cannot be captured or operated on a virtual display.");
+        }
+        PhoneAccessibilityService ax = PhoneAccessibilityService.instance;
+        if (ax != null && vd.displayId > 0) {
+            ax.guardVirtualDisplayWindows(vd.displayId, alsoOwnUi);
+        }
+    }
+
+    private ShizukuBridge.VdState requireActiveGuardedVd(
+            int requestedDisplayId, boolean mutating, boolean alsoOwnUi, String lockActionDesc) throws BridgeException {
+        requireUnlockedForVd(mutating, lockActionDesc);
+        ShizukuBridge.SyncResult st = ShizukuBridge.getInstance().queryStatusSync(ctx);
+        if (!st.shizukuState.isBound()) {
+            throw shizukuFailureException(st.shizukuState, mutating);
+        }
+        ShizukuBridge.VdState vd = st.vdState;
+        if (!vd.active || vd.displayId <= 0) {
+            String msg = "No virtual display is active. Call phone_virtual_display_start first.";
+            throw mutating
+                    ? BridgeException.notSent("virtual_display_not_active", msg)
+                    : BridgeException.failed("virtual_display_not_active", msg);
+        }
+        if (requestedDisplayId > 0 && requestedDisplayId != vd.displayId) {
+            String msg = "Requested display_id=" + requestedDisplayId
+                    + " does not match active virtual display #" + vd.displayId + ".";
+            BridgeException ex = mutating
+                    ? BridgeException.notSent("display_id_mismatch", msg)
+                    : BridgeException.failed("display_id_mismatch", msg);
+            ex.put("requested_display_id", requestedDisplayId);
+            ex.put("active_display_id", vd.displayId);
+            throw ex;
+        }
+        checkVirtualDisplayPackageGuard(vd, alsoOwnUi);
+        ShizukuBridge.getInstance().recordVdActivity();
+        return vd;
+    }
+
+    private JSONObject buildVdStatusJson(ShizukuBridge.State st, ShizukuBridge.VdState vd) throws Exception {
+        ShizukuBridge bridge = ShizukuBridge.getInstance();
+        boolean guard = Prefs.sensitiveGuardEnabled(ctx);
+        boolean sensitive = vd.active
+                && VdPolicy.blockedSensitivePackage(guard, vd.topPackage, vd.launchedPackage) != null;
+        if (!sensitive && vd.active && guard && vd.displayId > 0) {
+            PhoneAccessibilityService ax = PhoneAccessibilityService.instance;
+            if (ax != null && ax.sensitiveOnVirtualDisplay(vd.displayId) != null) {
+                sensitive = true;
+            }
+        }
+
+        boolean accessibilityConnected = PhoneAccessibilityService.isConnected();
+        if (BridgeState.get().accessibilityConnected != accessibilityConnected) {
+            final boolean connectedSnapshot = accessibilityConnected;
+            BridgeState.update(bs -> bs.accessibilityConnected = connectedSnapshot);
+        }
+        BridgeState bridgeState = BridgeState.get();
+
+        JSONObject out = new JSONObject();
+        out.put("shizuku_status", ShizukuBridge.statusCodeName(st.status));
+        out.put("shizuku_connected", st.isBound());
+        out.put("shizuku_uid", st.uid);
+        out.put("accessibility_connected", accessibilityConnected);
+        out.put("wake_lock_held", bridgeState.wakeLockHeld);
+        out.put("real_screen_locked", isRealScreenLocked());
+        out.put("active", vd.active);
+        out.put("display_id", vd.displayId);
+        out.put("width", vd.width);
+        out.put("height", vd.height);
+        out.put("dpi", vd.dpi);
+        out.put("top_package", vd.topPackage);
+        out.put("top_activity", sensitive ? "" : vd.topActivity);
+        out.put("launched_package", vd.launchedPackage);
+        out.put("has_frame", vd.hasFrame);
+        out.put("frames", vd.frames);
+        out.put("sensitive_app_active", sensitive);
+        out.put("idle_timeout_minutes", bridge.getIdleTimeoutMinutes());
+        out.put("idle_remaining_seconds", bridge.getIdleRemainingSeconds());
+        String stopReason = vd.active ? "" : bridge.getStopReason();
+        out.put("stop_reason", stopReason);
+        String lastErr = !vd.error.isEmpty()
+                ? vd.error
+                : (!st.isBound() ? st.detail : (vd.active ? "" : bridge.getStopReasonMessage()));
+        out.put("last_error", lastErr);
+        return out;
+    }
+
+    private JSONObject virtualDisplayStatus() throws Exception {
+        ShizukuBridge bridge = ShizukuBridge.getInstance();
+        ShizukuBridge.SyncResult res = bridge.queryStatusSync(ctx);
+        if (res.vdState != null && res.vdState.active) {
+            bridge.recordVdActivity();
+        }
+        return buildVdStatusJson(res.shizukuState, res.vdState);
+    }
+
+    private JSONObject virtualDisplayStart(JSONObject p) throws Exception {
+        int width = p.optInt("width", VdUserService.DEFAULT_WIDTH);
+        int height = p.optInt("height", VdUserService.DEFAULT_HEIGHT);
+        int dpi = p.optInt("dpi", VdUserService.DEFAULT_DPI);
+        if (width <= 0) width = VdUserService.DEFAULT_WIDTH;
+        if (height <= 0) height = VdUserService.DEFAULT_HEIGHT;
+        if (dpi <= 0) dpi = VdUserService.DEFAULT_DPI;
+        String geomErr = VdPolicy.validateGeometry(width, height, dpi);
+        if (geomErr != null) {
+            throw BridgeException.notSent("invalid_args", geomErr);
+        }
+
+        int idleTimeoutMinutes;
+        try {
+            Object rawIdle = (p != null && p.has("idle_timeout_minutes") && !p.isNull("idle_timeout_minutes"))
+                    ? p.opt("idle_timeout_minutes")
+                    : null;
+            idleTimeoutMinutes = VdPolicy.parseIdleTimeoutMinutes(rawIdle);
+        } catch (IllegalArgumentException e) {
+            throw BridgeException.notSent("invalid_args", e.getMessage());
+        }
+
+        String pkg = p.optString("package", "").trim();
+        if (!pkg.isEmpty()) {
+            if (isOwnPackage(pkg)) {
+                throw BridgeException.guarded("protected_ui",
+                        "DroidPod's own app cannot be launched on a virtual display.");
+            }
+            if (Prefs.sensitiveGuardEnabled(ctx) && SensitiveApps.isSensitive(pkg)) {
+                throw BridgeException.blockedApp(pkg);
+            }
+        }
+
+        requireUnlockedForVd(true, "starting a virtual display");
+
+        ShizukuBridge.SyncResult res = ShizukuBridge.getInstance()
+                .startVirtualDisplaySync(ctx, width, height, dpi, pkg, idleTimeoutMinutes);
+        if (!res.ok) {
+            throw BridgeException.notSent(res.errorCode, res.errorMessage);
+        }
+        try {
+            checkVirtualDisplayPackageGuard(res.vdState, true);
+        } catch (BridgeException guardEx) {
+            ShizukuBridge.getInstance().stopVirtualDisplayBestEffort("blocked_app");
+            throw guardEx;
+        }
+        JSONObject out = buildVdStatusJson(res.shizukuState, res.vdState);
+        out.put("outcome", BridgeException.SENT);
+        return out;
+    }
+
+    private JSONObject virtualDisplayStop() throws Exception {
+        ShizukuBridge.SyncResult res = ShizukuBridge.getInstance().stopVirtualDisplaySync(ctx);
+        if (!res.ok) {
+            throw BridgeException.notSent(res.errorCode, res.errorMessage);
+        }
+        JSONObject out = buildVdStatusJson(res.shizukuState, res.vdState);
+        out.put("outcome", BridgeException.SENT);
+        out.put("stopped", true);
+        out.put("was_active", res.wasActive);
+        out.put("previous_display_id", res.previousDisplayId);
+        return out;
+    }
+
+    private JSONObject vdScreenshot(JSONObject p, int requestedDisplayId) throws Exception {
+        ShizukuBridge.VdState vd = requireActiveGuardedVd(
+                requestedDisplayId, false, true, "capturing the virtual display");
+        int targetMaxW = Math.max(240, Math.min(p.optInt("max_width", 540), 1080));
+        int jpegQuality = Math.max(30, Math.min(p.optInt("quality", 75), 95));
+
+        ShizukuBridge.SyncResult frame = ShizukuBridge.getInstance().captureFrameSync(ctx, 600L);
+        if (!frame.ok) {
+            throw BridgeException.failed(frame.errorCode, frame.errorMessage);
+        }
+        // Re-verify lock and guard against the freshest post-capture state before returning pixels.
+        requireUnlockedForVd(false, "capturing the virtual display");
+        checkVirtualDisplayPackageGuard(frame.vdState, true);
+
+        byte[] rawJpeg = frame.frameJpeg;
+        Bitmap decoded = BitmapFactory.decodeByteArray(rawJpeg, 0, rawJpeg.length);
+        if (decoded == null) {
+            throw BridgeException.failed("screenshot_failed", "Failed to decode virtual display frame JPEG.");
+        }
+        try {
+            int origW = decoded.getWidth();
+            int origH = decoded.getHeight();
+            Bitmap finalBmp = decoded;
+            if (origW > targetMaxW) {
+                int scaledH = Math.max(1, (int) Math.round((double) origH * targetMaxW / origW));
+                finalBmp = Bitmap.createScaledBitmap(decoded, targetMaxW, scaledH, true);
+            }
+            try {
+                int imgW = finalBmp.getWidth();
+                int imgH = finalBmp.getHeight();
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                finalBmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, baos);
+                String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+
+                ShizukuBridge.getInstance().recordShotDimensions(vd.displayId, origW, origH, imgW, imgH);
+                JSONObject out = new JSONObject();
+                out.put("mime_type", "image/jpeg");
+                out.put("base64", b64);
+                out.put("screen_width", origW);
+                out.put("screen_height", origH);
+                out.put("image_width", imgW);
+                out.put("image_height", imgH);
+                out.put("display_id", vd.displayId);
+                return out;
+            } finally {
+                if (finalBmp != decoded) finalBmp.recycle();
+            }
+        } finally {
+            decoded.recycle();
+        }
+    }
+
+    private JSONObject vdClick(JSONObject p, int requestedDisplayId) throws Exception {
+        ShizukuBridge.VdState vd = requireActiveGuardedVd(
+                requestedDisplayId, true, true, "sending input to the virtual display");
+        boolean longClick = p.optBoolean("long_click", false);
+        Integer nodeId = optIntStrict(p, "node_id");
+        String text = optStringTrim(p, "text");
+        String resId = optStringTrim(p, "res_id");
+        Integer x = optIntStrict(p, "x");
+        Integer y = optIntStrict(p, "y");
+        boolean byNode = nodeId != null || text != null || resId != null;
+
+        int tx;
+        int ty;
+        if (byNode) {
+            PhoneAccessibilityService ax = PhoneAccessibilityService.instance;
+            if (ax == null) {
+                throw BridgeException.notSent("accessibility_disabled",
+                        "AccessibilityService is not enabled; pass x and y coordinates for virtual display clicks.");
+            }
+            Rect bounds = ax.resolveVirtualDisplayTargetBounds(vd.displayId, nodeId, text, resId, longClick);
+            tx = Math.max(0, Math.min(bounds.centerX(), vd.width - 1));
+            ty = Math.max(0, Math.min(bounds.centerY(), vd.height - 1));
+        } else {
+            if (x == null || y == null) {
+                throw BridgeException.notSent("invalid_args",
+                        "Provide x and y (in virtual display pixels), or node_id/text/res_id.");
+            }
+            tx = x;
+            ty = y;
+            if ("screenshot".equals(p.optString("coord_space", "screen"))) {
+                ShizukuBridge.ShotDimensions dims = ShizukuBridge.getInstance().getShotDimensions(vd.displayId);
+                if (dims == null) {
+                    throw BridgeException.notSent("no_screenshot",
+                            "coord_space \"screenshot\" needs a phone_screenshot taken on this virtual display first.");
+                }
+                tx = (int) Math.round((double) x * dims.screenWidth / dims.imageWidth);
+                ty = (int) Math.round((double) y * dims.screenHeight / dims.imageHeight);
+            }
+        }
+
+        if (tx < 0 || ty < 0 || tx >= vd.width || ty >= vd.height) {
+            throw BridgeException.notSent("out_of_bounds",
+                    "(" + tx + "," + ty + ") is outside the " + vd.width + "x" + vd.height
+                            + " virtual display #" + vd.displayId + ".");
+        }
+
+        ShizukuBridge.SyncResult res = longClick
+                ? ShizukuBridge.getInstance().swipeSync(ctx, tx, ty, tx, ty, 600)
+                : ShizukuBridge.getInstance().tapSync(ctx, tx, ty);
+        if (!res.ok) {
+            throw BridgeException.notSent(res.errorCode, res.errorMessage);
+        }
+
+        JSONObject out = new JSONObject();
+        out.put("outcome", BridgeException.SENT);
+        out.put("display_id", vd.displayId);
+        out.put("method", longClick ? "vd_long_press" : "vd_tap");
+        out.put("x", tx);
+        out.put("y", ty);
+        attachOptionalVdTree(out, p, res.vdState);
+        return out;
+    }
+
+    private JSONObject vdScroll(JSONObject p, int requestedDisplayId) throws Exception {
+        ShizukuBridge.VdState vd = requireActiveGuardedVd(
+                requestedDisplayId, true, true, "sending input to the virtual display");
+        if (optStringTrim(p, "until_text") != null) {
+            throw BridgeException.notSent("virtual_display_tree_unavailable",
+                    "until_text scrolling is not supported on virtual display; use direction or x1/y1/x2/y2 swipe with phone_screenshot.");
+        }
+        int duration = Math.max(50, Math.min(p.optInt("duration_ms", 300), 3000));
+        int x1, y1, x2, y2;
+        if (p.has("x1") || p.has("y1") || p.has("x2") || p.has("y2")) {
+            Integer ox1 = optIntStrict(p, "x1");
+            Integer oy1 = optIntStrict(p, "y1");
+            Integer ox2 = optIntStrict(p, "x2");
+            Integer oy2 = optIntStrict(p, "y2");
+            if (ox1 == null || oy1 == null || ox2 == null || oy2 == null) {
+                throw BridgeException.notSent("invalid_args", "A coordinate swipe needs x1, y1, x2 and y2.");
+            }
+            x1 = ox1;
+            y1 = oy1;
+            x2 = ox2;
+            y2 = oy2;
+        } else {
+            String dir = p.optString("direction", "down").toLowerCase(Locale.ROOT);
+            switch (dir) {
+                case "down":
+                    x1 = vd.width / 2;
+                    y1 = (vd.height * 3) / 4;
+                    x2 = vd.width / 2;
+                    y2 = vd.height / 4;
+                    break;
+                case "up":
+                    x1 = vd.width / 2;
+                    y1 = vd.height / 4;
+                    x2 = vd.width / 2;
+                    y2 = (vd.height * 3) / 4;
+                    break;
+                case "left":
+                    x1 = vd.width / 5;
+                    y1 = vd.height / 2;
+                    x2 = (vd.width * 4) / 5;
+                    y2 = vd.height / 2;
+                    break;
+                case "right":
+                    x1 = (vd.width * 4) / 5;
+                    y1 = vd.height / 2;
+                    x2 = vd.width / 5;
+                    y2 = vd.height / 2;
+                    break;
+                default:
+                    throw BridgeException.notSent("invalid_args", "Unsupported scroll direction: " + dir);
+            }
+        }
+
+        if (x1 < 0 || y1 < 0 || x1 >= vd.width || y1 >= vd.height
+                || x2 < 0 || y2 < 0 || x2 >= vd.width || y2 >= vd.height) {
+            throw BridgeException.notSent("out_of_bounds",
+                    "(" + x1 + "," + y1 + ")->(" + x2 + "," + y2 + ") is outside the "
+                            + vd.width + "x" + vd.height + " virtual display #" + vd.displayId + ".");
+        }
+
+        ShizukuBridge.SyncResult res = ShizukuBridge.getInstance().swipeSync(ctx, x1, y1, x2, y2, duration);
+        if (!res.ok) {
+            throw BridgeException.notSent(res.errorCode, res.errorMessage);
+        }
+
+        JSONObject out = new JSONObject();
+        out.put("outcome", BridgeException.SENT);
+        out.put("display_id", vd.displayId);
+        out.put("method", "vd_swipe");
+        out.put("x1", x1);
+        out.put("y1", y1);
+        out.put("x2", x2);
+        out.put("y2", y2);
+        out.put("duration_ms", duration);
+        attachOptionalVdTree(out, p, res.vdState);
+        return out;
+    }
+
+    private JSONObject vdGlobalAction(JSONObject p, int requestedDisplayId) throws Exception {
+        ShizukuBridge.VdState vd = requireActiveGuardedVd(
+                requestedDisplayId, true, true, "sending input to the virtual display");
+        String action = p.optString("action", "").toLowerCase(Locale.ROOT);
+        Integer explicitKeyCode = optIntStrict(p, "key_code");
+        int keyCode;
+        if (explicitKeyCode != null) {
+            if (explicitKeyCode <= 0 || explicitKeyCode > KeyEvent.getMaxKeyCode()) {
+                throw BridgeException.notSent("invalid_args", "Invalid key_code: " + explicitKeyCode);
+            }
+            keyCode = explicitKeyCode;
+        } else {
+            switch (action) {
+                case "back":
+                    keyCode = KeyEvent.KEYCODE_BACK;
+                    break;
+                case "home":
+                    keyCode = KeyEvent.KEYCODE_HOME;
+                    break;
+                case "recents":
+                    keyCode = KeyEvent.KEYCODE_APP_SWITCH;
+                    break;
+                default:
+                    throw BridgeException.notSent("invalid_args",
+                            "Action \"" + action + "\" is not supported on a virtual display; use back, home, recents, or key_code.");
+            }
+        }
+
+        ShizukuBridge.SyncResult res = ShizukuBridge.getInstance().keyEventSync(ctx, keyCode);
+        if (!res.ok) {
+            throw BridgeException.notSent(res.errorCode, res.errorMessage);
+        }
+
+        JSONObject out = new JSONObject();
+        out.put("outcome", BridgeException.SENT);
+        out.put("display_id", vd.displayId);
+        out.put("action", action);
+        out.put("key_code", keyCode);
+        out.put("method", "vd_key_event");
+        attachOptionalVdTree(out, p, res.vdState);
+        return out;
+    }
+
+    private JSONObject vdGetTree(JSONObject p, int requestedDisplayId) throws Exception {
+        ShizukuBridge.VdState vd = requireActiveGuardedVd(
+                requestedDisplayId, false, false, "reading the virtual display tree");
+        PhoneAccessibilityService ax = PhoneAccessibilityService.instance;
+        if (ax == null) {
+            throw BridgeException.failed("accessibility_disabled",
+                    "The DroidPod accessibility service is not enabled on the phone.");
+        }
+        String fallbackPkg = VdPolicy.effectivePackage(vd.topPackage, vd.launchedPackage);
+        return ax.getVirtualDisplayTree(p, vd.displayId, vd.height, fallbackPkg);
+    }
+
+    private void attachOptionalVdTree(JSONObject out, JSONObject p, ShizukuBridge.VdState vd) {
+        if (!p.optBoolean("return_tree", true) || vd == null || !vd.active || vd.displayId <= 0) {
+            return;
+        }
+        if (isRealScreenLocked()) return;
+        PhoneAccessibilityService ax = PhoneAccessibilityService.instance;
+        if (ax == null) return;
+        try {
+            Thread.sleep(200L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        if (isRealScreenLocked()) return;
+        // Re-check fresh top package after input settled so navigating into a sensitive app never leaks a tree.
+        ShizukuBridge.SyncResult fresh = ShizukuBridge.getInstance().queryStatusSync(ctx);
+        ShizukuBridge.VdState cur = (fresh != null && fresh.vdState != null && fresh.vdState.active) ? fresh.vdState : vd;
+        if (VdPolicy.blockedSensitivePackage(Prefs.sensitiveGuardEnabled(ctx), cur.topPackage, cur.launchedPackage) != null) {
+            return;
+        }
+        String fallbackPkg = VdPolicy.effectivePackage(cur.topPackage, cur.launchedPackage);
+        JSONObject screen = ax.tryCaptureVirtualDisplayScreen(p, cur.displayId, cur.height, fallbackPkg);
+        if (screen != null) {
+            try {
+                out.put("screen", screen);
+            } catch (Exception ignored) {
+            }
+        }
     }
 }

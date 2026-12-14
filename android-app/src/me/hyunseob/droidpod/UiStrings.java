@@ -114,6 +114,11 @@ interface UiStrings {
         ALERT_KEY_EXPIRING_TITLE("alert_key_expiring_title"),
         ALERT_KEY_EXPIRING_24H("alert_key_expiring_24h"),
         ALERT_BG_KILL_TITLE("alert_bg_kill_title"),
+        ALERT_ACCESSIBILITY_TITLE("alert_accessibility_title"),
+        ALERT_ACCESSIBILITY_BODY("alert_accessibility_body"),
+        STATUS_ACCESSIBILITY_CONNECTED("status_accessibility_connected"),
+        STATUS_ACCESSIBILITY_DISCONNECTED("status_accessibility_disconnected"),
+        ACTION_OPEN_ACCESSIBILITY("action_open_accessibility"),
         NOTICE_BG_KILL_LOW_MEMORY("notice_bg_kill_low_memory"),
         NOTICE_BG_KILL_GENERIC("notice_bg_kill_generic");
 

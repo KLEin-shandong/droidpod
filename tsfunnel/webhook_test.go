@@ -187,8 +187,8 @@ func TestWebhookTestEventIsSignedAndDelivered(t *testing.T) {
 			t.Errorf("%s = %q, want %q", name, got, want)
 		}
 	}
-	if serverVersion == "" {
-		t.Errorf("serverVersion is empty")
+	if serverVersion == "" || serverVersion != "0.7.2-vd7" {
+		t.Errorf("serverVersion = %q, want 0.7.2-vd7", serverVersion)
 	}
 	if _, direct, tailnet := rig.counts(); len(direct) != 1 || direct[0] != "203.0.113.10:80" || len(tailnet) != 0 {
 		t.Errorf("dialed direct=%v tailnet=%v, want the resolved public address", direct, tailnet)

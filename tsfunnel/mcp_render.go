@@ -30,7 +30,7 @@ var errorHints = map[string]string{
 	"ambiguous_app":                  "Call again with one of candidates[].package.",
 	"app_not_found":                  "Use phone_list_apps to find the package.",
 	"deep_link_not_allowed":          "Pass allow_deep_link:true if opening an app link is intended.",
-	"accessibility_disabled":         "Ask the user to enable DroidPod under Settings > Accessibility.",
+	"accessibility_disabled":         "DroidPod's accessibility service is disconnected or disabled. Ask the user to re-enable DroidPod under Settings > Accessibility (if it already appears enabled, toggle it off and on again).",
 	"notification_listener_disabled": "Ask the user to enable notification access for DroidPod.",
 	"bridge_unreachable":             "Nothing was sent. The phone app is restarting; retry in a few seconds.",
 	"insufficient_scope":             "Nothing was sent. This connection can only read. To control the phone, the user has to remove the DroidPod server from this client, add it again and approve it with the phone:control scope.",
@@ -40,6 +40,19 @@ var errorHints = map[string]string{
 	"blocked_notification":           "A notification from an app protected by Sensitive App Guard is showing (notification shade, lock screen or a banner), so no screenshot is taken. phone_get_tree still reads this screen with that notification left out. Close the shade or wait for the banner to go, then retry.",
 	"protected_ui":                   "Leave this screen with phone_global_action home or phone_open_app. Its tree can still be read with phone_get_tree; the pairing code is never included.",
 	"paused":                         "DroidPod is paused on the phone. Ask the user to tap Resume in the DroidPod app.",
+	"shizuku_not_running":            "Shizuku is not running on the phone. Start Shizuku (wireless/USB ADB) and retry.",
+	"shizuku_unauthorized":           "DroidPod is not authorized in Shizuku. Ask the user to grant Shizuku permission in the DroidPod or Shizuku app.",
+	"shizuku_unsupported":            "Shizuku v11 or newer is required for virtual displays.",
+	"shizuku_not_bound":              "Shizuku UserService is not connected yet. Open DroidPod on the phone to reconnect Shizuku, then retry.",
+	"shizuku_error":                  "Shizuku UserService reported an error. Check phone_virtual_display_status or reconnect Shizuku in the DroidPod app.",
+	"virtual_display_not_active":     "No virtual display is active. Call phone_virtual_display_start first.",
+	"display_id_mismatch":            "Pass display_id:-1 or the active display_id reported by phone_virtual_display_status.",
+	"virtual_display_no_frame":       "The virtual display has not produced a frame yet. Launch an app or wait briefly, then retry phone_screenshot.",
+	"virtual_display_tree_unavailable": "Virtual display accessibility tree is unavailable on this screen. Use phone_screenshot with display_id:-1 and pass x/y coordinates to phone_click or phone_scroll.",
+	"virtual_display_start_failed":   "Could not create the virtual display. Check phone_virtual_display_status for last_error.",
+	"virtual_display_stop_failed":    "Could not release the virtual display. Check phone_virtual_display_status for Shizuku status.",
+	"virtual_display_launch_failed":  "Could not launch the requested package on the virtual display. Check the package name with phone_list_apps.",
+	"virtual_display_input_failed":   "Input injection to the virtual display failed. Check phone_virtual_display_status for last_error.",
 }
 
 // hiddenProtectedNote explains rows that are missing from a tree: content of a
@@ -131,6 +144,9 @@ func field(v any) string {
 func renderScreen(sc map[string]any) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "screen: package=%s", field(sc["package"]))
+	if did, ok := sc["display_id"]; ok {
+		fmt.Fprintf(&b, " display_id=%s", field(did))
+	}
 	if tp, _ := sc["tree_package"].(string); tp != "" {
 		fmt.Fprintf(&b, " tree_package=%s", tp)
 	}

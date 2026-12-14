@@ -29,10 +29,15 @@ final class Alerts {
      * @return the alert to show, or null when nothing needs one
      */
     static Alert pick(BridgeState st, boolean setupDone, boolean batteryOk, long nowSeconds) {
-        return pick(st, setupDone, batteryOk, nowSeconds, UiStrings.english());
+        return pick(st, setupDone, batteryOk, true, nowSeconds, UiStrings.english());
     }
 
     static Alert pick(BridgeState st, boolean setupDone, boolean batteryOk, long nowSeconds, UiStrings s) {
+        return pick(st, setupDone, batteryOk, true, nowSeconds, s);
+    }
+
+    static Alert pick(BridgeState st, boolean setupDone, boolean batteryOk, boolean accessibilityOk,
+            long nowSeconds, UiStrings s) {
         UiStrings text = s != null ? s : UiStrings.english();
         if (st.tsKeyExpired) {
             return new Alert("key_expired", text.get(UiStrings.Key.ALERT_KEY_EXPIRED_TITLE),
@@ -41,6 +46,11 @@ final class Alerts {
         if (setupDone && !st.funnelReady && !st.authUrl.isEmpty()) {
             return new Alert("needs_login:" + st.authUrl, text.get(UiStrings.Key.ALERT_NEEDS_LOGIN_TITLE),
                     text.get(UiStrings.Key.ALERT_NEEDS_LOGIN_BODY));
+        }
+        if (setupDone && !accessibilityOk) {
+            return new Alert("accessibility_disconnected",
+                    text.get(UiStrings.Key.ALERT_ACCESSIBILITY_TITLE),
+                    text.get(UiStrings.Key.ALERT_ACCESSIBILITY_BODY));
         }
         if (setupDone && !batteryOk) {
             return new Alert("battery_opt", text.get(UiStrings.Key.ALERT_BATTERY_TITLE),

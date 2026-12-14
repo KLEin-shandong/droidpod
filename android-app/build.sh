@@ -40,6 +40,7 @@ fi
 command -v javac >/dev/null 2>&1 || die "javac not found. Install JDK 17 or set JAVA_HOME."
 command -v keytool >/dev/null 2>&1 || die "keytool not found. Install JDK 17 or set JAVA_HOME."
 command -v zip >/dev/null 2>&1 || die "zip not found."
+command -v unzip >/dev/null 2>&1 || die "unzip not found."
 
 # ---- Android SDK -------------------------------------------------------------
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
@@ -76,7 +77,7 @@ PLATFORM="$(pick_version "$SDK/platforms" 36 34 android-)"
 ANDROID_JAR="$SDK/platforms/$PLATFORM/android.jar"
 [ -f "$ANDROID_JAR" ] || die "$ANDROID_JAR is missing."
 
-for tool in aapt2 d8 zipalign apksigner; do
+for tool in aapt2 aidl d8 zipalign apksigner; do
   [ -x "$BT/$tool" ] || die "$BT/$tool is missing."
 done
 echo "Using JDK $(javac -version 2>&1 | awk '{print $2}'), build-tools $BT_VERSION, platform $PLATFORM"
@@ -127,15 +128,91 @@ if [ "$TSBIN_ABI" != "$TARGET_ABI" ]; then
   esac
 fi
 
+SHIZUKU_VERSION="13.1.5"
+SHIZUKU_MAVEN_BASE="https://repo1.maven.org/maven2/dev/rikka/shizuku"
+SHIZUKU_DIR="$ROOT/third_party/shizuku"
+SHIZUKU_SPECS=(
+  "api:4def9bde498ef8626614c2fc5db9af4749c86f16f6c33e3f5658d35e70bab59b"
+  "provider:b0f18cd9812464ec171c53cac93a819fe411718a3965c311f01eb4de265381b3"
+  "aidl:33fe7191cdd69fcb66d649264f3b0c47acb2f3d6343afc05b98dbbff6f221963"
+  "shared:4659642c9339be0a26e9c65bb8648f7ad6d8f4a465f557993ccbc78802381635"
+)
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    die "Neither sha256sum nor shasum found; cannot verify Shizuku AAR checksums."
+  fi
+}
+
+download_file() {
+  local url="$1" dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 3 --connect-timeout 15 -o "$dest" "$url"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 15 -t 3 -O "$dest" "$url"
+  else
+    die "Neither curl nor wget found; cannot download $url"
+  fi
+}
+
+mkdir -p "$SHIZUKU_DIR"
+SHIZUKU_AARS=()
+for spec in "${SHIZUKU_SPECS[@]}"; do
+  artifact="${spec%%:*}"
+  expected_sha="${spec#*:}"
+  aar="$SHIZUKU_DIR/shizuku-${artifact}-${SHIZUKU_VERSION}.aar"
+  if [ ! -f "$aar" ]; then
+    url="$SHIZUKU_MAVEN_BASE/$artifact/$SHIZUKU_VERSION/${artifact}-${SHIZUKU_VERSION}.aar"
+    tmp="$SHIZUKU_DIR/.shizuku-${artifact}-${SHIZUKU_VERSION}.$$.tmp"
+    echo "Downloading Shizuku $artifact $SHIZUKU_VERSION from Maven Central..."
+    if ! download_file "$url" "$tmp"; then
+      rm -f "$tmp"
+      die "Failed to download $url"
+    fi
+    actual_sha="$(sha256_file "$tmp")"
+    if [ "$actual_sha" != "$expected_sha" ]; then
+      rm -f "$tmp"
+      die "SHA-256 mismatch for downloaded $aar: expected $expected_sha, got $actual_sha"
+    fi
+    mv -f "$tmp" "$aar"
+  else
+    actual_sha="$(sha256_file "$aar")"
+    if [ "$actual_sha" != "$expected_sha" ]; then
+      die "SHA-256 mismatch for $aar: expected $expected_sha, got $actual_sha"
+    fi
+  fi
+  SHIZUKU_AARS+=("$aar")
+done
+
 rm -rf "$BUILD"
-mkdir -p "$BUILD/gen" "$BUILD/classes" "$BUILD/dex" "$BUILD/native/lib/$TARGET_ABI"
+mkdir -p "$BUILD/gen" "$BUILD/libs" "$BUILD/classes" "$BUILD/dex" "$BUILD/native/lib/$TARGET_ABI"
 cp "$TSBIN" "$BUILD/native/lib/$TARGET_ABI/libtsfunnel.so"
 chmod 755 "$BUILD/native/lib/$TARGET_ABI/libtsfunnel.so"
 
-echo "[1/6] aapt2 compile..."
+echo "[1/8] extract Shizuku AARs..."
+LIB_JARS=()
+LIBS_CP=""
+for aar in "${SHIZUKU_AARS[@]}"; do
+  jar_out="$BUILD/libs/$(basename "$aar" .aar).jar"
+  unzip -p "$aar" classes.jar > "$jar_out"
+  [ -s "$jar_out" ] || die "Failed to extract classes.jar from $aar"
+  LIB_JARS+=("$jar_out")
+  LIBS_CP="${LIBS_CP:+$LIBS_CP:}$jar_out"
+done
+
+echo "[2/8] aidl..."
+while IFS= read -r aidl_file; do
+  "$BT/aidl" --lang=java -I "$DIR/src" -o "$BUILD/gen" "$aidl_file"
+done < <(find "$DIR/src" -name "*.aidl" | sort)
+
+echo "[3/8] aapt2 compile..."
 "$BT/aapt2" compile --dir "$DIR/res" -o "$BUILD/res.zip"
 
-echo "[2/6] aapt2 link..."
+echo "[4/8] aapt2 link..."
 "$BT/aapt2" link \
   -o "$BUILD/unaligned.apk" \
   -I "$ANDROID_JAR" \
@@ -143,24 +220,24 @@ echo "[2/6] aapt2 link..."
   --java "$BUILD/gen" \
   "$BUILD/res.zip"
 
-echo "[3/6] javac..."
+echo "[5/8] javac..."
 find "$DIR/src" "$BUILD/gen" -name "*.java" > "$BUILD/sources.txt"
 javac -encoding UTF-8 -source 11 -target 11 -Xlint:-options \
-  -classpath "$ANDROID_JAR" -d "$BUILD/classes" @"$BUILD/sources.txt"
+  -classpath "$ANDROID_JAR${LIBS_CP:+:$LIBS_CP}" -d "$BUILD/classes" @"$BUILD/sources.txt"
 
-echo "[4/6] d8..."
+echo "[6/8] d8..."
 find "$BUILD/classes" -name "*.class" > "$BUILD/classes.txt"
 # shellcheck disable=SC2046
-"$BT/d8" --min-api 28 --lib "$ANDROID_JAR" --output "$BUILD/dex" $(cat "$BUILD/classes.txt")
+"$BT/d8" --min-api 28 --lib "$ANDROID_JAR" --output "$BUILD/dex" $(cat "$BUILD/classes.txt") "${LIB_JARS[@]}"
 
-echo "[5/6] package classes.dex + libtsfunnel.so & zipalign..."
+echo "[7/8] package classes.dex + libtsfunnel.so & zipalign..."
 cp "$BUILD/unaligned.apk" "$BUILD/with-dex.apk"
-(cd "$BUILD/dex" && zip -q -u "$BUILD/with-dex.apk" classes.dex)
+(cd "$BUILD/dex" && zip -q -u "$BUILD/with-dex.apk" classes*.dex)
 # Stored, not compressed: the binary is run from the extracted native lib dir.
 (cd "$BUILD/native" && zip -q -u -0 "$BUILD/with-dex.apk" "lib/$TARGET_ABI/libtsfunnel.so")
 "$BT/zipalign" -f -p 4 "$BUILD/with-dex.apk" "$BUILD/aligned.apk"
 
-echo "[6/6] sign..."
+echo "[8/8] sign..."
 if [ -n "${KEYSTORE_PATH:-}" ]; then
   [ -f "$KEYSTORE_PATH" ] || die "KEYSTORE_PATH=$KEYSTORE_PATH does not exist."
   [ -n "${KEYSTORE_PASS:-}" ] || die "KEYSTORE_PASS is required with KEYSTORE_PATH."

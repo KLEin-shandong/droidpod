@@ -18,3 +18,6 @@ phone_global_action | global_action | yes | control
 phone_open_app | open_app | yes | control
 phone_open_url | open_url | yes | control
 phone_reply_notification | reply_notification | yes | none
+phone_virtual_display_start | virtual_display_start | yes | none
+phone_virtual_display_stop | virtual_display_stop | yes | none
+phone_virtual_display_status | virtual_display_status | no | none

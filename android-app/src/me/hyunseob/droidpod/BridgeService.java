@@ -15,6 +15,7 @@ import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.content.res.Configuration;
 import android.net.ConnectivityManager;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -31,12 +32,15 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import me.hyunseob.droidpod.vd.R;
+import me.hyunseob.droidpod.vd.ShizukuBridge;
 import org.json.JSONObject;
 
 public class BridgeService extends Service {
     private static final String TAG = "DroidPod";
-    public static final String PACKAGE = "me.hyunseob.droidpod";
+    public static final String PACKAGE = "me.hyunseob.droidpod.vd";
     /** Restart tsfunnel even when hostname and auth key are unchanged (the UI's explicit restart). */
     public static final String EXTRA_FORCE_RESTART = "force_restart";
     public static final String CHANNEL_ID = "droidpod_channel";
@@ -76,6 +80,26 @@ public class BridgeService extends Service {
 
     /** Longest a single RPC may run. tsfunnel's HTTP timeout is this plus 5 seconds. */
     private static final long MAX_BUDGET_MS = 15000;
+
+    private final Object keepAliveLock = new Object();
+    private PowerManager.WakeLock partialWakeLock;
+    private WifiManager.WifiLock wifiLock;
+    private ScheduledFuture<?> wakeLockTimer;
+    private volatile long lastMcpActivityElapsedMs = 0L;
+
+    private final ShizukuBridge.VdListener vdListener = vd -> {
+        try {
+            postStatus();
+            refreshKeepAliveLocks();
+        } catch (Throwable t) {
+            Log.w(TAG, "vdListener update failed: " + t.getClass().getSimpleName());
+        }
+    };
+
+    /** Reports whether BridgeService is currently alive in this process. */
+    public static boolean isRunning() {
+        return BridgeState.get().serviceRunning;
+    }
 
     /** Starts the service if needed. Safe to call repeatedly; a running bridge is left untouched. */
     public static void ensureStarted(Context ctx) {
@@ -132,10 +156,36 @@ public class BridgeService extends Service {
         if (paused) {
             PhoneAccessibilityService.releaseScreenHold();
             PhoneAccessibilityService.hideOverlayNow();
+            ShizukuBridge.getInstance().stopVirtualDisplayBestEffort("paused");
         }
         BridgeService svc = instance;
-        if (svc != null) svc.postStatus();
+        if (svc != null) {
+            svc.postStatus();
+            svc.refreshKeepAliveLocks();
+        }
         ControlClient.controlPool.execute(() -> ControlClient.syncControl(app));
+    }
+
+    /** Called when PhoneAccessibilityService connects or disconnects so alerts and status stay fresh. */
+    public static void onAccessibilityStateChanged(Context ctx, boolean connected) {
+        if (ctx == null) return;
+        Log.i(TAG, "Accessibility service state changed: connected=" + connected);
+        BridgeService svc = instance;
+        if (svc != null) {
+            try {
+                svc.postStatus();
+            } catch (Throwable ignored) {
+            }
+        }
+        refreshAlertNotification(ctx);
+    }
+
+    /** Called after ControlClient syncs /control/status so active MCP streams update the WakeLock. */
+    static void onControlSynced(Context ctx) {
+        BridgeService svc = instance;
+        if (svc != null) {
+            svc.refreshKeepAliveLocks();
+        }
     }
 
     /** Whole days remaining before the Tailscale node key expires, or -1 if expiry is disabled. */
@@ -188,6 +238,13 @@ public class BridgeService extends Service {
         instance = this;
         Prefs.getPairingCode(this);
         Prefs.webhookUrl(this);
+        try {
+            ShizukuBridge.getInstance().init(this);
+            ShizukuBridge.getInstance().addVdListener(vdListener);
+        } catch (Throwable t) {
+            Log.w(TAG, "ShizukuBridge init failed (continuing without virtual display): " + t.getClass().getSimpleName());
+        }
+        BridgeState.update(bs -> bs.accessibilityConnected = PhoneAccessibilityService.isConnected());
         refreshPowerAndDataState(this);
         checkRecentBackgroundKill();
         if (Prefs.isPaused(this)) postStatus();
@@ -195,6 +252,7 @@ public class BridgeService extends Service {
         registerPowerReceivers();
         startLocalRpcServer();
         supervisor.startTsFunnelSupervisor();
+        refreshKeepAliveLocks();
         // Periodically sync Tailscale health & battery/data restrictions in the
         // background so alerts surface even when the user hasn't opened the app.
         monitorScheduler.scheduleWithFixedDelay(() -> {
@@ -204,23 +262,158 @@ public class BridgeService extends Service {
         refreshAlertNotification(this);
     }
 
+    private void recordMcpActivity() {
+        lastMcpActivityElapsedMs = SystemClock.elapsedRealtime();
+        long nowWall = System.currentTimeMillis();
+        BridgeState.update(bs -> bs.lastMcpActivityMs = Math.max(bs.lastMcpActivityMs, nowWall));
+        refreshKeepAliveLocks();
+    }
+
+    /**
+     * Evaluates {@link VdPolicy#shouldHoldWakeLock} and acquires or releases a
+     * {@link PowerManager#PARTIAL_WAKE_LOCK} (plus optional low-latency WifiLock).
+     * Never uses {@code ACQUIRE_CAUSES_WAKEUP}, so a locked screen remains dark.
+     */
+    @SuppressWarnings("deprecation")
+    void refreshKeepAliveLocks() {
+        boolean vdActive = false;
+        try {
+            ShizukuBridge.VdState vd = ShizukuBridge.getInstance().getVdState();
+            vdActive = vd != null && vd.active && vd.displayId > 0;
+        } catch (Throwable ignored) {
+        }
+        BridgeState st = BridgeState.get();
+        boolean paused = Prefs.isPaused(this);
+        long nowElapsed = SystemClock.elapsedRealtime();
+        // Also honor recent MCP activity reported by tsfunnel (e.g. GET /mcp or POST /mcp
+        // handled in tsfunnel before a local RPC hits Java).
+        long effectiveLastElapsed = lastMcpActivityElapsedMs;
+        if (st.lastMcpActivityMs > 0L) {
+            long ageMs = System.currentTimeMillis() - st.lastMcpActivityMs;
+            if (ageMs >= 0L && ageMs < VdPolicy.MCP_WAKELOCK_IDLE_MS) {
+                long inferredElapsed = Math.max(1L, nowElapsed - ageMs);
+                if (inferredElapsed > effectiveLastElapsed) {
+                    effectiveLastElapsed = inferredElapsed;
+                }
+            }
+        }
+        boolean shouldHold = VdPolicy.shouldHoldWakeLock(
+                running, paused, vdActive, st.mcpActiveStreams,
+                nowElapsed, effectiveLastElapsed, VdPolicy.MCP_WAKELOCK_IDLE_MS);
+        long nextCheckMs = VdPolicy.nextWakeLockCheckDelayMs(
+                running, paused, vdActive, st.mcpActiveStreams,
+                nowElapsed, effectiveLastElapsed, VdPolicy.MCP_WAKELOCK_IDLE_MS);
+
+        boolean heldNow;
+        synchronized (keepAliveLock) {
+            if (wakeLockTimer != null) {
+                wakeLockTimer.cancel(false);
+                wakeLockTimer = null;
+            }
+            if (shouldHold) {
+                try {
+                    if (partialWakeLock == null) {
+                        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                        if (pm != null) {
+                            partialWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DroidPod:KeepAlive");
+                            partialWakeLock.setReferenceCounted(false);
+                        }
+                    }
+                    if (partialWakeLock != null) {
+                        partialWakeLock.acquire(VdPolicy.WAKELOCK_SLICE_MS);
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "Partial WakeLock acquire failed: " + t.getClass().getSimpleName());
+                }
+                try {
+                    if (wifiLock == null) {
+                        WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                        if (wm != null) {
+                            int mode = Build.VERSION.SDK_INT >= 29
+                                    ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                    : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                            wifiLock = wm.createWifiLock(mode, "DroidPod:WifiKeepAlive");
+                            wifiLock.setReferenceCounted(false);
+                        }
+                    }
+                    if (wifiLock != null && !wifiLock.isHeld()) {
+                        wifiLock.acquire();
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "WifiLock acquire failed: " + t.getClass().getSimpleName());
+                }
+                heldNow = partialWakeLock != null && partialWakeLock.isHeld();
+                if (nextCheckMs > 0L && running && !monitorScheduler.isShutdown()) {
+                    try {
+                        wakeLockTimer = monitorScheduler.schedule(
+                                this::refreshKeepAliveLocks, nextCheckMs, TimeUnit.MILLISECONDS);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } else {
+                releaseKeepAliveLocksLocked();
+                heldNow = false;
+            }
+        }
+        if (BridgeState.get().wakeLockHeld != heldNow) {
+            final boolean finalHeld = heldNow;
+            BridgeState.update(bs -> bs.wakeLockHeld = finalHeld);
+        }
+    }
+
+    private void releaseKeepAliveLocksLocked() {
+        if (wakeLockTimer != null) {
+            wakeLockTimer.cancel(false);
+            wakeLockTimer = null;
+        }
+        if (partialWakeLock != null) {
+            try {
+                if (partialWakeLock.isHeld()) partialWakeLock.release();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (wifiLock != null) {
+            try {
+                if (wifiLock.isHeld()) wifiLock.release();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private void registerPowerReceivers() {
         try {
             powerReceiver = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
-                    if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
-                        PhoneAccessibilityService.releaseScreenHold();
-                        return;
+                    try {
+                        String action = intent == null ? "" : intent.getAction();
+                        if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                            PhoneAccessibilityService.releaseScreenHold();
+                        }
+                        refreshPowerAndDataState(context);
+                        refreshKeepAliveLocks();
+                        refreshAlertNotification(context);
+                        if (running && !Prefs.isPaused(context)) {
+                            if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                                supervisor.scheduleNetworkPush("screen_on", true);
+                            } else if (Build.VERSION.SDK_INT >= 23
+                                    && PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED.equals(action)) {
+                                supervisor.scheduleNetworkPush("device_idle_changed", true);
+                            }
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "powerReceiver error: " + t.getClass().getSimpleName());
                     }
-                    refreshPowerAndDataState(context);
-                    refreshAlertNotification(context);
                 }
             };
             IntentFilter filter = new IntentFilter();
-            filter.addAction(Intent.ACTION_SCREEN_OFF);
             filter.addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
             filter.addAction(ConnectivityManager.ACTION_RESTRICT_BACKGROUND_CHANGED);
+            filter.addAction(Intent.ACTION_SCREEN_OFF);
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            if (Build.VERSION.SDK_INT >= 23) {
+                filter.addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
+            }
             if (Build.VERSION.SDK_INT >= 33) {
                 registerReceiver(powerReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
             } else {
@@ -343,6 +536,9 @@ public class BridgeService extends Service {
                 try {
                     JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
                     String action = req.optString("action", "");
+                    if (!"pairing_code".equals(action)) {
+                        recordMcpActivity();
+                    }
                     JSONObject params = req.optJSONObject("params");
                     if (params == null) params = new JSONObject();
                     long budget = Math.max(1000, Math.min(req.optLong("deadline_ms", MAX_BUDGET_MS), MAX_BUDGET_MS));
@@ -353,16 +549,16 @@ public class BridgeService extends Service {
                     JSONObject result = rpc.dispatch(action, params, SystemClock.uptimeMillis() + budget, callerName, leaseTtlMs);
                     resp.put("ok", true);
                     resp.put("result", result);
-                } catch (Exception e) {
+                } catch (Throwable t) {
                     resp.put("ok", false);
                     resp.put("error_code", "bad_request");
-                    resp.put("error", e.getMessage() != null ? e.getMessage() : e.toString());
+                    resp.put("error", t.getMessage() != null ? t.getMessage() : t.toString());
                 }
                 return new LocalLink.Answer(200, resp.toString().getBytes(StandardCharsets.UTF_8));
             });
-        } catch (Exception e) {
+        } catch (Throwable t) {
             // The class name only: the message could quote the request.
-            Log.e(TAG, "handleLocalHttp error: " + e.getClass().getSimpleName());
+            Log.e(TAG, "handleLocalHttp error: " + t.getClass().getSimpleName());
             try {
                 sock.close();
             } catch (IOException ignored) {
@@ -431,8 +627,9 @@ public class BridgeService extends Service {
             boolean setupDone = sp.getBoolean(Prefs.KEY_SETUP_COMPLETED, false);
             PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
             boolean batteryOk = pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
+            boolean accessibilityOk = PhoneAccessibilityService.isConnected();
 
-            Alerts.Alert alert = Alerts.pick(BridgeState.get(), setupDone, batteryOk,
+            Alerts.Alert alert = Alerts.pick(BridgeState.get(), setupDone, batteryOk, accessibilityOk,
                     System.currentTimeMillis() / 1000L, AndroidStrings.of(ctx));
             if (alert == null) {
                 if (!lastAlertKey.isEmpty()) {
@@ -472,7 +669,16 @@ public class BridgeService extends Service {
         if (nm != null) {
             String status = BridgeState.get().lastStatus;
             if ("Starting…".equals(status)) status = getString(R.string.status_starting);
-            nm.notify(1, buildNotification(Prefs.isPaused(this) ? getString(R.string.status_paused) : status));
+            String text;
+            if (Prefs.isPaused(this)) {
+                text = getString(R.string.status_paused);
+            } else {
+                ShizukuBridge.VdState vd = ShizukuBridge.getInstance().getVdState();
+                text = (vd != null && vd.active && vd.displayId > 0)
+                        ? status + " · VD #" + vd.displayId
+                        : status;
+            }
+            nm.notify(1, buildNotification(text));
         }
     }
 
@@ -503,13 +709,29 @@ public class BridgeService extends Service {
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        // Keep the foreground MCP server alive when the user swipes the launcher task away.
+        Log.i(TAG, "Task removed; keeping BridgeService alive.");
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
     public void onDestroy() {
         running = false;
         if (instance == this) instance = null;
+        synchronized (keepAliveLock) {
+            releaseKeepAliveLocksLocked();
+        }
+        try {
+            ShizukuBridge.getInstance().removeVdListener(vdListener);
+            ShizukuBridge.getInstance().stopVirtualDisplayBestEffort("service_stopped");
+        } catch (Throwable ignored) {
+        }
         BridgeState.update(bs -> {
             bs.serviceRunning = false;
             bs.clientCount = -1;
             bs.funnelReady = false;
+            bs.wakeLockHeld = false;
         });
         PhoneAccessibilityService.releaseScreenHold();
         supervisor.unregisterNetworkCallback();

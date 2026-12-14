@@ -159,6 +159,12 @@ final class MainUiTest {
         Check.that(ui.needRestricted, "with the restricted-settings help on Android 13 and later");
         Check.eq("Accessibility service is off.", ui.warningText, "and the warning names the first missing permission");
         Check.eq(MainUi.Act.SHOW_CHECKS, ui.warningRun.act, "with a way to the checks");
+        Check.eq("Accessibility: Disconnected — re-enable in Settings", ui.statusAccessibilityText,
+                "status card highlights disconnected accessibility");
+        Check.eq(MainUi.Tone.AMBER, ui.statusAccessibilityTone, "in amber tone");
+        Check.that(ui.statusAccessibilityActionVisible, "with a 1-tap Settings button");
+        Check.eq(MainUi.Act.OPEN_ACCESSIBILITY_SETTINGS, ui.statusAccessibilityRun.act,
+                "opening Accessibility Settings directly");
 
         in.manualSetupStep = 2;
         Check.eq(2, MainUi.of(in).activeSetupIdx, "a step unfolded by hand stays open while it is to do");
@@ -174,6 +180,10 @@ final class MainUiTest {
         Check.that(ui.markSetupCompleted && !ui.showFirstRunSetup, "five of five completes the setup");
         Check.eq(-1, ui.manualSetupStep, "and folds the step that was open");
         Check.eq("5/5 ready · Show", ui.checksSummary, "with the checks folded away");
+        Check.eq("Accessibility: Connected", ui.statusAccessibilityText,
+                "status card shows connected accessibility");
+        Check.eq(MainUi.Tone.GREEN, ui.statusAccessibilityTone, "in green tone");
+        Check.that(!ui.statusAccessibilityActionVisible, "hiding the reconnect shortcut when connected");
 
         in.batteryOk = false;
         ui = MainUi.of(in);

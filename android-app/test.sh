@@ -37,10 +37,12 @@ javac -encoding UTF-8 -Xlint:-options -d "$OUT" \
   "$PKG/MainUi.java" \
   "$PKG/OperationLog.java" \
   "$PKG/SafeUrls.java" \
+  "$PKG/SensitiveApps.java" \
   "$PKG/SetupExtras.java" \
   "$PKG/StatusIssues.java" \
   "$PKG/TsEvents.java" \
   "$PKG/UiStrings.java" \
+  "$PKG/VdPolicy.java" \
   $(find "$DIR/test" -name "*.java")
 java -ea -Ddroidpod.res.dir="$DIR/res" -cp "$OUT" me.hyunseob.droidpod.Tests
 

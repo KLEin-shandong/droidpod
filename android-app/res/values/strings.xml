@@ -290,4 +290,37 @@
         <item quantity="other">Expires in %1$d days. Disable key expiry in the Tailscale admin console.</item>
     </plurals>
     <string name="alert_bg_kill_title">DroidPod was stopped by Android</string>
+    <string name="alert_accessibility_title">Accessibility service disconnected</string>
+    <string name="alert_accessibility_body">DroidPod accessibility service is disconnected. Open Settings &gt; Accessibility to re-enable it.</string>
+    <string name="status_accessibility_connected">Accessibility: Connected</string>
+    <string name="status_accessibility_disconnected">Accessibility: Disconnected — re-enable in Settings</string>
+    <string name="action_open_accessibility">Accessibility Settings</string>
+
+    <!-- Shizuku (Virtual Display) -->
+    <string name="shizuku_title">Shizuku</string>
+    <string name="shizuku_status_not_running">Not running</string>
+    <string name="shizuku_status_unsupported">Unsupported version (v11+ required)</string>
+    <string name="shizuku_status_unauthorized">Not authorized</string>
+    <string name="shizuku_status_binding">Binding UserService…</string>
+    <string name="shizuku_status_bound">Connected (uid=%1$d)</string>
+    <string name="shizuku_status_error">Error: %1$s</string>
+    <string name="shizuku_action_authorize">Authorize Shizuku</string>
+    <string name="shizuku_action_retry">Retry</string>
+    <string name="shizuku_action_authorized">Authorized</string>
+    <string name="vd_action_launch_calculator">Launch Calculator on VD</string>
+    <string name="vd_action_stop">Stop Virtual Display</string>
+    <string name="vd_status_inactive">Virtual display: Inactive</string>
+    <string name="vd_status_working">Virtual display: Working…</string>
+    <string name="vd_status_active">Virtual display #%1$d (%2$dx%3$d) · Top: %4$s</string>
+    <string name="vd_status_active_error">Virtual display #%1$d (%2$dx%3$d) · Error: %4$s</string>
+    <string name="vd_status_error">Virtual display error: %1$s</string>
+    <string name="vd_top_unknown">unknown</string>
+    <string name="vd_action_refresh">Refresh Frame</string>
+    <string name="vd_action_back">Back</string>
+    <string name="vd_preview_cd">Virtual display preview</string>
+    <string name="vd_preview_hint">Tap preview to interact (auto-refreshes every 1s)</string>
+    <string name="vd_preview_tapped">Tapped (%1$d, %2$d)</string>
+    <string name="vd_preview_back_sent">Sent Back key</string>
+    <string name="vd_preview_no_frame">No frame: %1$s</string>
+    <string name="vd_preview_input_error">Input failed: %1$s</string>
 </resources>

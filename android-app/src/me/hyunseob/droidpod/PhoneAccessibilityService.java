@@ -9,6 +9,7 @@ import static me.hyunseob.droidpod.ScreenTree.str;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
+import me.hyunseob.droidpod.vd.R;
 import android.accessibilityservice.GestureDescription;
 import android.accessibilityservice.InputMethod;
 import android.app.KeyguardManager;
@@ -29,8 +30,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.Base64;
 import android.util.DisplayMetrics;
+import android.util.Log;
+import android.util.SparseArray;
 import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -94,14 +98,53 @@ public class PhoneAccessibilityService extends AccessibilityService {
     private volatile long lastUiEventAt;
     private volatile String lastAppPackage = "";
     private volatile AgentOverlay overlay;
+    private volatile Generation vdCurrent;
+    private volatile int vdCurrentDisplayId = -1;
     final ControlScreenHold screenHold = new ControlScreenHold(this);
 
     // ---------------------------------------------------------------- lifecycle
+
+    /**
+     * Reports whether DroidPod's accessibility service is currently bound and connected.
+     * Both {@link #onUnbind} and {@link #onDestroy} clear {@link #instance} so a zombie
+     * service reference never causes silent tool failures.
+     */
+    public static boolean isConnected() {
+        return instance != null;
+    }
+
+    /**
+     * Checks whether DroidPod's accessibility service is still listed as enabled in
+     * {@link Settings.Secure#ENABLED_ACCESSIBILITY_SERVICES}. Useful to distinguish
+     * "user turned it off" from "OS unbound/killed the service while enabled".
+     */
+    public static boolean isAccessibilitySettingEnabled(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            String enabled = Settings.Secure.getString(
+                    ctx.getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            if (enabled == null || enabled.isEmpty()) return false;
+            String pkg = ctx.getPackageName();
+            String full = pkg + "/" + PhoneAccessibilityService.class.getName();
+            String shortName = pkg + "/." + PhoneAccessibilityService.class.getSimpleName();
+            for (String entry : enabled.split(":")) {
+                if (full.equals(entry) || shortName.equals(entry)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
+        BridgeState.update(bs -> {
+            bs.accessibilityConnected = true;
+            bs.accessibilityDisconnectedAt = 0L;
+        });
         overlay = new AgentOverlay(this);
         // Loads the pairing code so it is redacted from the first tree on.
         Prefs.getPairingCode(this);
@@ -110,6 +153,7 @@ public class PhoneAccessibilityService extends AccessibilityService {
         if (!BridgeState.get().serviceRunning) {
             BridgeService.ensureStarted(this);
         }
+        BridgeService.onAccessibilityStateChanged(this, true);
     }
 
     @Override
@@ -127,7 +171,29 @@ public class PhoneAccessibilityService extends AccessibilityService {
 
     @Override
     public void onInterrupt() {
+        Log.w("DroidPod", "PhoneAccessibilityService interrupted.");
         screenHold.cancel();
+    }
+
+    @Override
+    public boolean onUnbind(Intent intent) {
+        Log.w("DroidPod", "PhoneAccessibilityService unbound by system.");
+        if (instance == this) instance = null;
+        screenHold.cancel();
+        if (overlay != null) {
+            try {
+                overlay.destroy();
+            } catch (Throwable ignored) {
+            }
+            overlay = null;
+        }
+        BridgeState.update(bs -> {
+            bs.accessibilityConnected = false;
+            bs.accessibilityDisconnectedAt = System.currentTimeMillis();
+        });
+        BridgeService.onAccessibilityStateChanged(this, false);
+        // Return false so Android performs a clean onBind + onServiceConnected if it rebinds later.
+        return false;
     }
 
     @Override
@@ -136,9 +202,19 @@ public class PhoneAccessibilityService extends AccessibilityService {
         screenHold.cancel();
         super.onDestroy();
         if (overlay != null) {
-            overlay.destroy();
+            try {
+                overlay.destroy();
+            } catch (Throwable ignored) {
+            }
             overlay = null;
         }
+        BridgeState.update(bs -> {
+            bs.accessibilityConnected = false;
+            if (bs.accessibilityDisconnectedAt == 0L) {
+                bs.accessibilityDisconnectedAt = System.currentTimeMillis();
+            }
+        });
+        BridgeService.onAccessibilityStateChanged(this, false);
     }
 
     // ---------------------------------------------------------------- overlay
@@ -1091,6 +1167,332 @@ public class PhoneAccessibilityService extends AccessibilityService {
     public JSONObject getTree(JSONObject p) throws Exception {
         steadyScreen();
         return new JSONObject().put("screen", captureScreen(p));
+    }
+
+    // ---------------------------------------------------------------- virtual display tree (API 30+)
+
+    /**
+     * Returns interactive windows belonging to {@code displayId} via
+     * {@link AccessibilityService#getWindowsOnAllDisplays()} (API 30+).
+     * Never alters real-screen {@link #windowsSafe()} behavior.
+     */
+    private List<AccessibilityWindowInfo> windowsForDisplay(int displayId, List<Integer> exposedDisplayIdsOut) {
+        if (displayId <= Display.DEFAULT_DISPLAY || Build.VERSION.SDK_INT < 30) {
+            return Collections.emptyList();
+        }
+        try {
+            SparseArray<List<AccessibilityWindowInfo>> all = getWindowsOnAllDisplays();
+            if (all == null || all.size() == 0) return Collections.emptyList();
+
+            if (exposedDisplayIdsOut != null) {
+                for (int i = 0; i < all.size(); i++) {
+                    exposedDisplayIdsOut.add(all.keyAt(i));
+                }
+            }
+
+            List<AccessibilityWindowInfo> matched = new ArrayList<>();
+            List<AccessibilityWindowInfo> direct = all.get(displayId);
+            if (direct != null) {
+                for (AccessibilityWindowInfo w : direct) {
+                    if (w != null && !isOwnOverlay(w)) matched.add(w);
+                }
+            }
+            if (matched.isEmpty()) {
+                for (int i = 0; i < all.size(); i++) {
+                    List<AccessibilityWindowInfo> list = all.valueAt(i);
+                    if (list == null) continue;
+                    for (AccessibilityWindowInfo w : list) {
+                        if (w != null && w.getDisplayId() == displayId && !isOwnOverlay(w)) {
+                            matched.add(w);
+                        }
+                    }
+                }
+            }
+            return matched;
+        } catch (Throwable t) {
+            Log.w("DroidPod", "windowsForDisplay(" + displayId + ") failed: " + t.getMessage());
+            return Collections.emptyList();
+        }
+    }
+
+    private static AccessibilityNodeInfo getDisplayRoot(List<AccessibilityWindowInfo> ws) {
+        if (ws == null || ws.isEmpty()) return null;
+        for (AccessibilityWindowInfo w : ws) {
+            if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION && w.isActive()) {
+                AccessibilityNodeInfo r = w.getRoot();
+                if (r != null) return r;
+            }
+        }
+        for (AccessibilityWindowInfo w : ws) {
+            if (w.isFocused()) {
+                AccessibilityNodeInfo r = w.getRoot();
+                if (r != null) return r;
+            }
+        }
+        for (AccessibilityWindowInfo w : ws) {
+            if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                AccessibilityNodeInfo r = w.getRoot();
+                if (r != null) return r;
+            }
+        }
+        for (AccessibilityWindowInfo w : ws) {
+            if (w.getType() == AccessibilityWindowInfo.TYPE_SYSTEM
+                    || w.getType() == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) {
+                AccessibilityNodeInfo r = w.getRoot();
+                if (r != null) return r;
+            }
+        }
+        return null;
+    }
+
+    private static String displayForegroundPackage(List<AccessibilityWindowInfo> ws, String fallbackPkg) {
+        for (int pass = 0; pass < 3; pass++) {
+            for (AccessibilityWindowInfo w : ws) {
+                if (w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                if (pass == 0 && !w.isActive()) continue;
+                if (pass == 1 && !w.isFocused()) continue;
+                String pkg = windowPackage(w);
+                if (pkg != null && !pkg.isEmpty()) return pkg;
+            }
+        }
+        return fallbackPkg == null ? "" : fallbackPkg;
+    }
+
+    private String sensitiveOnDisplayWindows(List<AccessibilityWindowInfo> ws) {
+        boolean on = Prefs.sensitiveGuardEnabled(this);
+        guardOn = on;
+        hiddenTexts = on ? NotificationBridgeService.protectedTexts() : Collections.<String>emptySet();
+        if (!on || ws == null || ws.isEmpty()) return null;
+        for (AccessibilityWindowInfo w : ws) {
+            String pkg = windowPackage(w);
+            if (SensitiveApps.isSensitive(pkg)) return pkg;
+        }
+        return null;
+    }
+
+    /** Returns the sensitive package currently visible on a virtual display's accessibility windows, or null. */
+    public String sensitiveOnVirtualDisplay(int displayId) {
+        if (displayId <= 0) return null;
+        List<AccessibilityWindowInfo> ws = windowsForDisplay(displayId, null);
+        return sensitiveOnDisplayWindows(ws);
+    }
+
+    /** Checks any accessibility windows exposed on a virtual display against Sensitive App Guard and DroidPod UI. */
+    public void guardVirtualDisplayWindows(int displayId, boolean alsoOwnUi) throws BridgeException {
+        List<AccessibilityWindowInfo> ws = windowsForDisplay(displayId, null);
+        if (ws.isEmpty()) return;
+        String blocked = sensitiveOnDisplayWindows(ws);
+        if (blocked != null) throw BridgeException.blockedApp(blocked);
+        if (!alsoOwnUi) return;
+        for (AccessibilityWindowInfo w : ws) {
+            String pkg = windowPackage(w);
+            if (BridgeService.PACKAGE.equals(pkg) || "me.hyunseob.droidpod".equals(pkg)) {
+                throw BridgeException.guarded("protected_ui",
+                        "DroidPod's own screen cannot be operated or captured on a virtual display.");
+            }
+        }
+    }
+
+    private JSONObject buildVirtualDisplayScreen(
+            JSONObject p,
+            int displayId,
+            int vdHeight,
+            String fallbackTopPackage,
+            List<AccessibilityWindowInfo> ws,
+            AccessibilityNodeInfo root) throws Exception {
+        boolean compact = !"json".equals(p.optString("format", "compact"));
+        boolean onlyInteractive = p.optBoolean("only_interactive", true);
+        int limit = Math.max(10, Math.min(p.optInt("max_nodes", 120), 300));
+
+        String blocked = sensitiveOnDisplayWindows(ws);
+        if (blocked != null) {
+            throw BridgeException.blockedApp(blocked);
+        }
+
+        String fgPkg = displayForegroundPackage(ws, fallbackTopPackage);
+        String rootPkg = str(root.getPackageName());
+
+        JSONObject screen = new JSONObject();
+        screen.put("format", compact ? "compact" : "json");
+        screen.put("display_id", displayId);
+        screen.put("package", fgPkg);
+        if (!rootPkg.isEmpty() && !rootPkg.equals(fgPkg)) {
+            screen.put("tree_package", rootPkg);
+        }
+        screen.put("screen_on", true);
+        screen.put("is_locked", isLocked());
+        screen.put("ime_visible", imeBounds(ws) != null);
+        screen.put("windows", windowsJson(ws, 5));
+
+        boolean[] truncated = {false};
+        int[] hidden = {0};
+        List<ScreenTree.N> kept = ScreenTree.lines(root, onlyInteractive, truncated, hidden);
+
+        int omitted = 0;
+        int trimHeight = vdHeight > 0 ? vdHeight : screenSize()[1];
+        if (kept.size() > limit) {
+            omitted = kept.size() - limit;
+            kept = ScreenTree.trim(kept, limit, trimHeight);
+            truncated[0] = true;
+        }
+
+        Generation g = new Generation(nextGen(), root.getWindowId());
+        StringBuilder lines = new StringBuilder();
+        JSONArray nodes = new JSONArray();
+        int count = 0;
+        for (ScreenTree.N n : kept) {
+            int id = g.idFor(n);
+            if (id < 0) {
+                truncated[0] = true;
+                break;
+            }
+            count++;
+            if (compact) {
+                if (lines.length() > 0) lines.append('\n');
+                ScreenTree.appendLine(lines, id, n);
+            } else {
+                nodes.put(ScreenTree.nodeJson(id, n));
+            }
+        }
+        vdCurrent = g;
+        vdCurrentDisplayId = displayId;
+
+        screen.put("truncated", truncated[0]);
+        screen.put("node_count", count);
+        if (omitted > 0) screen.put("omitted", omitted);
+        if (hidden[0] > 0) screen.put("hidden_protected", hidden[0]);
+        if (compact) screen.put("tree", lines.toString());
+        else screen.put("nodes", nodes);
+        return screen;
+    }
+
+    /**
+     * Captures the accessibility tree for virtual display {@code displayId} in the same
+     * format as the real screen. If the OS does not expose windows for this virtual display
+     * to AccessibilityService, logs honestly and throws {@code virtual_display_tree_unavailable}.
+     */
+    public JSONObject getVirtualDisplayTree(
+            JSONObject p, int displayId, int vdHeight, String fallbackTopPackage) throws Exception {
+        List<Integer> exposed = new ArrayList<>();
+        List<AccessibilityWindowInfo> ws = windowsForDisplay(displayId, exposed);
+        AccessibilityNodeInfo root = getDisplayRoot(ws);
+        if (ws.isEmpty() || root == null) {
+            Log.i("DroidPod", "Virtual display #" + displayId
+                    + " accessibility tree unavailable (exposed_displays=" + exposed
+                    + ", matched_windows=" + ws.size() + ")");
+            JSONArray avail = new JSONArray();
+            for (Integer id : exposed) avail.put(id);
+            throw BridgeException.failed(
+                    "virtual_display_tree_unavailable",
+                    "Virtual display accessibility tree is unavailable for display #" + displayId
+                            + " (the system did not expose virtual display windows to AccessibilityService). "
+                            + "Use phone_screenshot with display_id=" + displayId + " (or -1) instead.")
+                    .put("display_id", displayId)
+                    .put("available_displays", avail);
+        }
+        JSONObject screen = buildVirtualDisplayScreen(p, displayId, vdHeight, fallbackTopPackage, ws, root);
+        return new JSONObject().put("screen", screen);
+    }
+
+    /**
+     * Best-effort virtual display screen tree capture after a VD input action.
+     * Returns null (without failing the input) if the OS does not expose VD windows.
+     */
+    public JSONObject tryCaptureVirtualDisplayScreen(
+            JSONObject p, int displayId, int vdHeight, String fallbackTopPackage) {
+        try {
+            List<AccessibilityWindowInfo> ws = windowsForDisplay(displayId, null);
+            AccessibilityNodeInfo root = getDisplayRoot(ws);
+            if (ws.isEmpty() || root == null) return null;
+            return buildVirtualDisplayScreen(p, displayId, vdHeight, fallbackTopPackage, ws, root);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Resolves a node_id / text / res_id target on a virtual display to its screen bounds
+     * when the system exposes virtual display accessibility windows. Throws
+     * {@code virtual_display_tree_unavailable} when VD windows are not exposed.
+     */
+    public Rect resolveVirtualDisplayTargetBounds(
+            int displayId, Integer nodeId, String text, String resId, boolean longClick) throws Exception {
+        List<Integer> exposed = new ArrayList<>();
+        List<AccessibilityWindowInfo> ws = windowsForDisplay(displayId, exposed);
+        AccessibilityNodeInfo root = getDisplayRoot(ws);
+        if (ws.isEmpty() || root == null) {
+            JSONArray avail = new JSONArray();
+            for (Integer id : exposed) avail.put(id);
+            throw BridgeException.notSent(
+                    "virtual_display_tree_unavailable",
+                    "Virtual display accessibility tree is unavailable for display #" + displayId
+                            + ". Use phone_screenshot with display_id=" + displayId
+                            + " (or -1) and pass x/y coordinates instead.")
+                    .put("display_id", displayId)
+                    .put("available_displays", avail);
+        }
+        String blocked = sensitiveOnDisplayWindows(ws);
+        if (blocked != null) throw BridgeException.blockedApp(blocked);
+
+        AccessibilityNodeInfo target = null;
+        if (nodeId != null) {
+            Generation g = vdCurrentDisplayId == displayId ? vdCurrent : null;
+            Entry e = g == null ? null : g.get(nodeId);
+            if (e == null) {
+                throw BridgeException.notSent("stale_node",
+                        "node_id " + nodeId + " does not belong to the latest tree for display #" + displayId + ".");
+            }
+            AccessibilityNodeInfo n = e.node;
+            if (!n.refresh() || !n.isVisibleToUser() || root.getWindowId() != n.getWindowId()) {
+                throw BridgeException.notSent("stale_node",
+                        "node_id " + nodeId + " is no longer visible on display #" + displayId + ".");
+            }
+            target = n;
+        } else {
+            String wantText = text == null ? null : normalize(text);
+            String wantRes = resId == null ? null : resId.trim().toLowerCase(Locale.ROOT);
+            List<AccessibilityNodeInfo> exact = new ArrayList<>();
+            List<AccessibilityNodeInfo> partial = new ArrayList<>();
+            walk(root, n -> {
+                if (!n.isVisibleToUser()) return true;
+                ScreenTree.N d = ScreenTree.describe(n);
+                if (wantRes != null) {
+                    String full = str(n.getViewIdResourceName()).toLowerCase(Locale.ROOT);
+                    String shortId = d.resId.toLowerCase(Locale.ROOT);
+                    if (!full.equals(wantRes) && !shortId.equals(wantRes)) return true;
+                }
+                if (wantText != null) {
+                    String nt = normalize(d.text);
+                    String nd = normalize(d.desc);
+                    if (nt.equals(wantText) || nd.equals(wantText)) {
+                        exact.add(n);
+                    } else if ((!nt.isEmpty() && nt.contains(wantText)) || (!nd.isEmpty() && nd.contains(wantText))) {
+                        partial.add(n);
+                    }
+                } else {
+                    exact.add(n);
+                }
+                return true;
+            });
+            List<AccessibilityNodeInfo> pool = !exact.isEmpty() ? exact : partial;
+            if (pool.isEmpty()) {
+                throw BridgeException.notSent("no_match",
+                        "No node matched selector on display #" + displayId + ".");
+            }
+            if (pool.size() > 1) {
+                throw BridgeException.notSent("ambiguous_selector",
+                        pool.size() + " nodes matched on display #" + displayId + "; pass node_id or x/y.");
+            }
+            target = pool.get(0);
+        }
+
+        Rect bounds = new Rect();
+        target.getBoundsInScreen(bounds);
+        if (bounds.isEmpty()) {
+            throw BridgeException.notSent("out_of_bounds",
+                    "Matched node has empty bounds on display #" + displayId + ".");
+        }
+        return bounds;
     }
 
     /**

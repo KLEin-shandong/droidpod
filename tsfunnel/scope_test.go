@@ -67,13 +67,15 @@ func TestReadOnlyScopeCannotControl(t *testing.T) {
 	}
 
 	args := map[string]map[string]any{
-		"phone_click":              {"node_id": "n1"},
-		"phone_type":               {"text": "hello"},
-		"phone_scroll":             {"direction": "down"},
-		"phone_global_action":      {"action": "home"},
-		"phone_open_app":           {"package": "com.example"},
-		"phone_open_url":           {"url": "https://example.com"},
-		"phone_reply_notification": {"key": "k", "text": "ok"},
+		"phone_click":                 {"node_id": "n1"},
+		"phone_type":                  {"text": "hello"},
+		"phone_scroll":                {"direction": "down"},
+		"phone_global_action":         {"action": "home"},
+		"phone_open_app":              {"package": "com.example"},
+		"phone_open_url":              {"url": "https://example.com"},
+		"phone_reply_notification":    {"key": "k", "text": "ok"},
+		"phone_virtual_display_start": {"package": "com.hihonor.calculator"},
+		"phone_virtual_display_stop":  {},
 	}
 	for name, spec := range toolActions {
 		if !spec.mutating {
@@ -100,11 +102,39 @@ func TestReadOnlyScopeCannotControl(t *testing.T) {
 	if text, isError := callTool(t, app, reader, "phone_status", map[string]any{}); isError {
 		t.Errorf("phone_status with a read-only token failed: %s", text)
 	}
+	if text, isError := callTool(t, app, reader, "phone_virtual_display_status", map[string]any{}); isError {
+		t.Errorf("phone_virtual_display_status with a read-only token failed: %s", text)
+	}
+	if text, isError := callTool(t, app, reader, "phone_screenshot", map[string]any{"display_id": -1}); isError {
+		t.Errorf("virtual display phone_screenshot with a read-only token failed: %s", text)
+	}
+	if text, isError := callTool(t, app, reader, "phone_get_tree", map[string]any{"display_id": -1}); isError {
+		t.Errorf("virtual display phone_get_tree with a read-only token failed: %s", text)
+	}
 	if text, isError := callTool(t, app, driver, "phone_open_url", args["phone_open_url"]); isError {
 		t.Errorf("phone_open_url with a full token failed: %s", text)
 	}
-	if sent.Load() == before {
-		t.Error("allowed calls did not reach the phone")
+	if sent.Load() != before+5 {
+		t.Errorf("expected 5 allowed calls to reach the phone, got %d", sent.Load()-before)
+	}
+	// Virtual display inputs with display_id must still be blocked for read-only scope.
+	for _, vdInput := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"phone_click", map[string]any{"x": 10, "y": 20, "display_id": -1}},
+		{"phone_scroll", map[string]any{"direction": "down", "display_id": -1}},
+		{"phone_global_action", map[string]any{"action": "back", "display_id": -1}},
+	} {
+		b := sent.Load()
+		text, isError := callTool(t, app, reader, vdInput.name, vdInput.args)
+		out := decode(t, text)
+		if !isError || out["error_code"] != "insufficient_scope" || out["outcome"] != outcomeNotSent {
+			t.Errorf("%s(vd) with read-only token: isError=%v %v", vdInput.name, isError, out)
+		}
+		if sent.Load() != b {
+			t.Errorf("%s(vd) with read-only token reached the phone", vdInput.name)
+		}
 	}
 }
 
@@ -314,10 +344,9 @@ func TestConsentDownscopingAuthCode(t *testing.T) {
 	if status != http.StatusOK || out["scope"] != scopeRead {
 		t.Fatalf("downscoped exchange: status %d %v, want %q", status, out, scopeRead)
 	}
-	callHome := func(token string) map[string]any {
+	callToolHTTP := func(token, body string) map[string]any {
 		t.Helper()
-		req, _ := http.NewRequest("POST", srv.URL+"/mcp", strings.NewReader(
-			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"phone_global_action","arguments":{"action":"home"}}}`))
+		req, _ := http.NewRequest("POST", srv.URL+"/mcp", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+token)
 		r, err := http.DefaultClient.Do(req)
@@ -332,8 +361,17 @@ func TestConsentDownscopingAuthCode(t *testing.T) {
 		_ = json.Unmarshal([]byte(content[0].(map[string]any)["text"].(string)), &payload)
 		return payload
 	}
-	if payload := callHome(out["access_token"].(string)); payload["error_code"] != "insufficient_scope" {
+	homeReq := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"phone_global_action","arguments":{"action":"home"}}}`
+	vdStartReq := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"phone_virtual_display_start","arguments":{}}}`
+	vdStopReq := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"phone_virtual_display_stop","arguments":{}}}`
+	if payload := callToolHTTP(out["access_token"].(string), homeReq); payload["error_code"] != "insufficient_scope" {
 		t.Fatalf("downscoped token allowed control: %v", payload)
+	}
+	if payload := callToolHTTP(out["access_token"].(string), vdStartReq); payload["error_code"] != "insufficient_scope" {
+		t.Fatalf("downscoped token allowed phone_virtual_display_start: %v", payload)
+	}
+	if payload := callToolHTTP(out["access_token"].(string), vdStopReq); payload["error_code"] != "insufficient_scope" {
+		t.Fatalf("downscoped token allowed phone_virtual_display_stop: %v", payload)
 	}
 	status, refreshed := exchange(t, srv, url.Values{
 		"grant_type":    {"refresh_token"},
@@ -344,7 +382,10 @@ func TestConsentDownscopingAuthCode(t *testing.T) {
 	if status != http.StatusOK || refreshed["scope"] != scopeRead {
 		t.Fatalf("downscoped refresh: status %d %v, want %q", status, refreshed, scopeRead)
 	}
-	if payload := callHome(refreshed["access_token"].(string)); payload["error_code"] != "insufficient_scope" {
+	if payload := callToolHTTP(refreshed["access_token"].(string), homeReq); payload["error_code"] != "insufficient_scope" {
 		t.Fatalf("refreshed downscoped token allowed control: %v", payload)
+	}
+	if payload := callToolHTTP(refreshed["access_token"].(string), vdStartReq); payload["error_code"] != "insufficient_scope" {
+		t.Fatalf("refreshed downscoped token allowed phone_virtual_display_start: %v", payload)
 	}
 }

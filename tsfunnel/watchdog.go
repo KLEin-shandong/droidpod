@@ -15,8 +15,8 @@ import (
 
 const (
 	keyExpiryWarnWindow  = 14 * 24 * time.Hour
-	watchdogPollInterval = 30 * time.Second
-	watchdogRebindAfter  = 60 * time.Second
+	watchdogPollInterval = 15 * time.Second
+	watchdogRebindAfter  = 30 * time.Second
 	watchdogRestartAfter = 3 * time.Minute
 )
 

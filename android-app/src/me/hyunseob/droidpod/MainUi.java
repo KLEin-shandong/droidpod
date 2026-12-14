@@ -35,6 +35,8 @@ final class MainUi {
         OPEN_WEB,
         /** Go to Settings with the system checks unfolded. */
         SHOW_CHECKS,
+        /** Open Android Accessibility settings directly. */
+        OPEN_ACCESSIBILITY_SETTINGS,
         /** Clear the notice that Android stopped the app in the background. */
         DISMISS_KILL_NOTICE
     }
@@ -125,6 +127,11 @@ final class MainUi {
     String statusAction;
     boolean statusPrimary;
     Action statusRun;
+    String statusAccessibilityText;
+    Tone statusAccessibilityTone;
+    boolean statusAccessibilityActionVisible;
+    String statusAccessibilityAction;
+    Action statusAccessibilityRun;
 
     // ---- Home: the warning under the banner
 
@@ -321,6 +328,21 @@ final class MainUi {
             ui.statusDetail = lastStatus;
             ui.statusButton(s.get(paused ? UiStrings.Key.ACTION_RESUME : UiStrings.Key.ACTION_PAUSE),
                     paused, new Action(Act.TOGGLE_PAUSE));
+        }
+
+        // Home status card: explicit Accessibility connection status + 1-tap recovery shortcut.
+        if (accessOk) {
+            ui.statusAccessibilityText = s.get(UiStrings.Key.STATUS_ACCESSIBILITY_CONNECTED);
+            ui.statusAccessibilityTone = Tone.GREEN;
+            ui.statusAccessibilityActionVisible = false;
+            ui.statusAccessibilityAction = null;
+            ui.statusAccessibilityRun = null;
+        } else {
+            ui.statusAccessibilityText = s.get(UiStrings.Key.STATUS_ACCESSIBILITY_DISCONNECTED);
+            ui.statusAccessibilityTone = Tone.AMBER;
+            ui.statusAccessibilityActionVisible = true;
+            ui.statusAccessibilityAction = s.get(UiStrings.Key.ACTION_OPEN_ACCESSIBILITY);
+            ui.statusAccessibilityRun = new Action(Act.OPEN_ACCESSIBILITY_SETTINGS);
         }
 
         // Home warning banner when a permission drops, Tailscale key expiry is

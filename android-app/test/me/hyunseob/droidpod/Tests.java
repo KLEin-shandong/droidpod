@@ -11,6 +11,7 @@ public final class Tests {
         BridgeStateTest.run();
         RulesTest.run();
         MainUiTest.run();
+        VdPolicyTest.run();
         System.out.println(Check.checks + " checks, " + Check.failures + " failed");
         if (Check.failures > 0) System.exit(1);
     }

@@ -229,6 +229,7 @@ func (a *App) handleMCP(w http.ResponseWriter, r *http.Request) bool {
 		})
 		return true
 	}
+	a.noteMCPActivity()
 	if r.Method == http.MethodDelete {
 		setCORS(w)
 		w.WriteHeader(http.StatusOK)
@@ -248,6 +249,9 @@ func (a *App) handleMCP(w http.ResponseWriter, r *http.Request) bool {
 // serveMCPStream keeps the event stream open until the client goes away.
 // DroidPod has nothing to push on it; the pings keep proxies from closing it.
 func (a *App) serveMCPStream(w http.ResponseWriter, r *http.Request) {
+	a.activeMCPStreams.Add(1)
+	defer a.activeMCPStreams.Add(-1)
+	a.noteMCPActivity()
 	setCORS(w)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -264,6 +268,7 @@ func (a *App) serveMCPStream(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:
+			a.noteMCPActivity()
 			_, _ = w.Write([]byte(": ping\n\n"))
 			if flusher != nil {
 				flusher.Flush()

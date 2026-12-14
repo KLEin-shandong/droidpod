@@ -1,6 +1,7 @@
 package me.hyunseob.droidpod;
 
 import android.accessibilityservice.AccessibilityService;
+import me.hyunseob.droidpod.vd.R;
 import android.content.Context;
 import android.content.res.Resources;
 import android.graphics.Canvas;

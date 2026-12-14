@@ -107,15 +107,18 @@ func TestToolsListCoversAllThirteenTools(t *testing.T) {
 			t.Errorf("tool %q has no object input schema", name)
 		}
 	}
-	if len(tools) != 13 || len(listed) != 13 {
-		t.Fatalf("got %d tools (%d distinct), want 13", len(tools), len(listed))
+	if len(tools) != 16 || len(listed) != 16 {
+		t.Fatalf("got %d tools (%d distinct), want 16", len(tools), len(listed))
 	}
 	for name := range toolActions {
 		if !listed[name] {
 			t.Errorf("tool %q can be called but is not listed", name)
 		}
 	}
-	for _, name := range []string{"phone_wait", "phone_open_url"} {
+	for _, name := range []string{
+		"phone_wait", "phone_open_url",
+		"phone_virtual_display_start", "phone_virtual_display_stop", "phone_virtual_display_status",
+	} {
 		if !listed[name] {
 			t.Errorf("new tool %q is missing", name)
 		}
@@ -608,8 +611,11 @@ func TestBlockedScreenIsExplained(t *testing.T) {
 }
 
 func TestServerVersion(t *testing.T) {
-	if !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(serverVersion) {
-		t.Fatalf("serverVersion = %q, want X.Y.Z semver", serverVersion)
+	if !regexp.MustCompile(`^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$`).MatchString(serverVersion) {
+		t.Fatalf("serverVersion = %q, want X.Y.Z[-prerelease] semver", serverVersion)
+	}
+	if serverVersion != "0.7.2-vd7" {
+		t.Errorf("serverVersion = %q, want 0.7.2-vd7", serverVersion)
 	}
 	app := newApp(t.TempDir(), "http://127.0.0.1:1/rpc", "secret")
 	resp := app.handleRPC(context.Background(), map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"})
@@ -643,5 +649,147 @@ func TestServerVersion(t *testing.T) {
 	}
 	if registry.Version != serverVersion {
 		t.Errorf("server.json version = %q, want %s", registry.Version, serverVersion)
+	}
+}
+
+func TestVirtualDisplayToolsAndDisplayIDSchema(t *testing.T) {
+	app := newApp(t.TempDir(), "http://127.0.0.1:1/rpc", "secret")
+	resp := app.handleRPC(context.Background(), map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+	tools := resp["result"].(map[string]any)["tools"].([]map[string]any)
+
+	byName := map[string]map[string]any{}
+	for _, tool := range tools {
+		byName[tool["name"].(string)] = tool
+	}
+
+	for _, name := range []string{"phone_get_tree", "phone_screenshot", "phone_click", "phone_scroll", "phone_global_action"} {
+		tool, ok := byName[name]
+		if !ok {
+			t.Fatalf("missing tool %s", name)
+		}
+		props := tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		p, ok := props["display_id"].(map[string]any)
+		if !ok || p["type"] != "integer" {
+			t.Errorf("%s missing integer display_id property: %v", name, props["display_id"])
+		}
+	}
+
+	startTool := byName["phone_virtual_display_start"]
+	startProps := startTool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+	for field, wantType := range map[string]string{
+		"package":              "string",
+		"width":                "integer",
+		"height":               "integer",
+		"dpi":                  "integer",
+		"idle_timeout_minutes": "integer",
+	} {
+		p, ok := startProps[field].(map[string]any)
+		if !ok || p["type"] != wantType {
+			t.Errorf("phone_virtual_display_start.%s = %v, want type %s", field, startProps[field], wantType)
+		}
+	}
+}
+
+func TestVirtualDisplayToolsForwardAndDisplayID(t *testing.T) {
+	var got []bridgeRequest
+	app := newBridgeApp(t, func(req bridgeRequest) any {
+		got = append(got, req)
+		return map[string]any{"outcome": "sent", "display_id": 5, "active": true}
+	})
+
+	callTool(t, app, context.Background(), "phone_virtual_display_start", map[string]any{
+		"package": "com.hihonor.calculator", "width": 720, "height": 1584, "dpi": 320,
+	})
+	callTool(t, app, context.Background(), "phone_virtual_display_status", map[string]any{})
+	callTool(t, app, context.Background(), "phone_click", map[string]any{"x": 100, "y": 200, "display_id": -1})
+	callTool(t, app, context.Background(), "phone_scroll", map[string]any{"direction": "down", "display_id": 5})
+	callTool(t, app, context.Background(), "phone_global_action", map[string]any{"action": "back", "display_id": -1})
+	callTool(t, app, context.Background(), "phone_get_tree", map[string]any{"display_id": -1})
+	callTool(t, app, context.Background(), "phone_virtual_display_stop", map[string]any{})
+
+	wantActions := []string{
+		"virtual_display_start", "virtual_display_status",
+		"click", "scroll", "global_action", "get_tree",
+		"virtual_display_stop",
+	}
+	if len(got) != len(wantActions) {
+		t.Fatalf("got %d bridge calls, want %d: %+v", len(got), len(wantActions), got)
+	}
+	for i, want := range wantActions {
+		if got[i].Action != want {
+			t.Errorf("call[%d].Action = %q, want %q", i, got[i].Action, want)
+		}
+	}
+	if got[0].Params["package"] != "com.hihonor.calculator" {
+		t.Errorf("start package = %v", got[0].Params["package"])
+	}
+	if got[2].Params["display_id"] != float64(-1) {
+		t.Errorf("click display_id = %v, want -1", got[2].Params["display_id"])
+	}
+	if got[3].Params["display_id"] != float64(5) {
+		t.Errorf("scroll display_id = %v, want 5", got[3].Params["display_id"])
+	}
+}
+
+func TestVirtualDisplayScreenshotIncludesDisplayIDMeta(t *testing.T) {
+	app := newBridgeApp(t, func(req bridgeRequest) any {
+		return map[string]any{
+			"mime_type": "image/jpeg", "base64": "QUJD",
+			"screen_width": 720, "screen_height": 1584, "image_width": 540, "image_height": 1188,
+			"display_id": 5,
+		}
+	})
+	resp := app.handleRPC(context.Background(), map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": "phone_screenshot", "arguments": map[string]any{"display_id": -1}},
+	})
+	content := resp["result"].(map[string]any)["content"].([]map[string]any)
+	if len(content) != 2 || content[0]["type"] != "image" || content[0]["data"] != "QUJD" {
+		t.Fatalf("unexpected content: %v", content)
+	}
+	meta := decode(t, content[1]["text"].(string))
+	if meta["display_id"] != float64(5) || meta["screen_width"] != float64(720) {
+		t.Errorf("virtual display screenshot meta = %v", meta)
+	}
+}
+
+func TestVirtualDisplayDoesNotConflictWithRealScreenLease(t *testing.T) {
+	app := newBridgeApp(t, func(req bridgeRequest) any {
+		return map[string]any{"outcome": "sent", "display_id": 5}
+	})
+	clientA := withCaller(context.Background(), rpcCaller{ClientID: "client_a", ClientName: "A", Scope: scopeFull})
+	clientB := withCaller(context.Background(), rpcCaller{ClientID: "client_b", ClientName: "B", Scope: scopeFull})
+
+	// Client A holds the real-screen lease via a normal phone_click.
+	if text, isError := callTool(t, app, clientA, "phone_click", map[string]any{"x": 10, "y": 20}); isError {
+		t.Fatalf("client A real click failed: %s", text)
+	}
+	// Client B can still operate on the virtual display without colliding with the real-screen lease.
+	if text, isError := callTool(t, app, clientB, "phone_virtual_display_start", map[string]any{}); isError {
+		t.Fatalf("client B virtual_display_start failed: %s", text)
+	}
+	if text, isError := callTool(t, app, clientB, "phone_click", map[string]any{"x": 50, "y": 60, "display_id": -1}); isError {
+		t.Fatalf("client B virtual click failed: %s", text)
+	}
+}
+
+func TestVirtualDisplayErrorHints(t *testing.T) {
+	for code, want := range map[string]string{
+		"shizuku_not_running":              "Shizuku",
+		"shizuku_unauthorized":             "Shizuku",
+		"virtual_display_not_active":       "phone_virtual_display_start",
+		"virtual_display_tree_unavailable": "phone_screenshot",
+	} {
+		app := newBridgeApp(t, func(req bridgeRequest) any {
+			return map[string]any{"error_code": code, "error": "failed"}
+		})
+		text, isError := callTool(t, app, context.Background(), "phone_get_tree", map[string]any{"display_id": -1})
+		m := decode(t, text)
+		if !isError || m["error_code"] != code {
+			t.Errorf("%s: got isError=%v %s", code, isError, text)
+		}
+		if hint, _ := m["hint"].(string); !strings.Contains(hint, want) {
+			t.Errorf("%s: hint %q should mention %q", code, hint, want)
+		}
 	}
 }

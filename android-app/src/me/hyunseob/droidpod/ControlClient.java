@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import me.hyunseob.droidpod.vd.ShizukuBridge;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -66,12 +67,16 @@ final class ControlClient {
             }
             JSONObject pairing = st.optJSONObject("pairing");
             long lockedForMs = pairing == null ? 0L : pairing.optLong("locked_for_ms", 0L);
+            int activeMcpStreams = Math.max(0, st.optInt("mcp_active_streams", 0));
+            long lastMcpActivityMs = Math.max(0L, st.optLong("last_mcp_activity_ms", 0L));
             BridgeState.update(bs -> {
                 bs.connectedClients = Collections.unmodifiableList(list);
                 bs.clientNames = names.toString();
                 bs.clientCount = st.optInt("client_count", list.size());
                 bs.pairingFailures = pairing == null ? 0 : pairing.optInt("failures", 0);
                 bs.pairingLockedUntilElapsed = lockedForMs > 0 ? SystemClock.elapsedRealtime() + lockedForMs : 0L;
+                bs.mcpActiveStreams = activeMcpStreams;
+                bs.lastMcpActivityMs = Math.max(bs.lastMcpActivityMs, lastMcpActivityMs);
             });
             JSONObject hook = st.optJSONObject("webhook");
             JSONObject last = hook == null ? null : hook.optJSONObject("last");
@@ -115,6 +120,7 @@ final class ControlClient {
             });
         }
         BridgeService.refreshPowerAndDataState(ctx);
+        BridgeService.onControlSynced(ctx);
         BridgeService.refreshAlertNotification(ctx);
     }
 
@@ -198,6 +204,7 @@ final class ControlClient {
         });
         PhoneAccessibilityService.releaseScreenHold();
         PhoneAccessibilityService.hideOverlayNow();
+        ShizukuBridge.getInstance().stopVirtualDisplayBestEffort("revoked");
         return res.optInt("revoked_clients", 0);
     }
 

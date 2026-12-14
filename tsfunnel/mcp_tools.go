@@ -28,8 +28,11 @@ var toolActions = map[string]toolSpec{
 	"phone_scroll":             {"scroll", true, screenControl},
 	"phone_global_action":      {"global_action", true, screenControl},
 	"phone_open_app":           {"open_app", true, screenControl},
-	"phone_open_url":           {"open_url", true, screenControl},
-	"phone_reply_notification": {"reply_notification", true, screenNone},
+	"phone_open_url":               {"open_url", true, screenControl},
+	"phone_reply_notification":     {"reply_notification", true, screenNone},
+	"phone_virtual_display_start":  {"virtual_display_start", true, screenNone},
+	"phone_virtual_display_stop":   {"virtual_display_stop", true, screenNone},
+	"phone_virtual_display_status": {"virtual_display_status", false, screenNone},
 }
 
 // readOnlyTools is the tool list for a token without the control scope.
@@ -68,6 +71,8 @@ func enumProp(desc string, values ...string) map[string]any {
 
 var returnTreeProp = prop("boolean", "Default true: wait for the screen to settle and return the fresh tree. false returns immediately without one.")
 
+var displayIdProp = prop("integer", "Target display: omitted or 0 = real screen (default); -1 = active virtual display; positive integer = specific virtual display_id (must match the active virtual display). Virtual display calls do not occupy the real screen.")
+
 var mcpTools = []map[string]any{
 	{
 		"name":        "phone_status",
@@ -81,14 +86,16 @@ var mcpTools = []map[string]any{
 			"format":           enumProp("compact (default) or json (one object per node).", "compact", "json"),
 			"only_interactive": prop("boolean", "Default true: interactive or labeled nodes only. false also lists bare containers."),
 			"max_nodes":        prop("integer", "Default 120 (10-300). Over the cap, text-only nodes are dropped first and truncated=true."),
+			"display_id":       displayIdProp,
 		}),
 	},
 	{
 		"name":        "phone_screenshot",
 		"description": "Visual fallback: a JPEG of the screen, for when the tree is empty or not enough (canvas, WebView, images). To click a point seen in the image, pass its image pixel to phone_click with coord_space:\"screenshot\".",
 		"inputSchema": schema(nil, map[string]any{
-			"max_width": prop("integer", "Max width in pixels (default 540, max 1080)."),
-			"quality":   prop("integer", "JPEG quality 30-95 (default 75)."),
+			"max_width":  prop("integer", "Max width in pixels (default 540, max 1080)."),
+			"quality":    prop("integer", "JPEG quality 30-95 (default 75)."),
+			"display_id": displayIdProp,
 		}),
 	},
 	{
@@ -103,6 +110,7 @@ var mcpTools = []map[string]any{
 			"coord_space": enumProp("What x/y are measured in: screen pixels (default) or pixels of the last phone_screenshot image.", "screen", "screenshot"),
 			"long_click":  prop("boolean", ""),
 			"return_tree": returnTreeProp,
+			"display_id":  displayIdProp,
 		}),
 	},
 	{
@@ -131,6 +139,7 @@ var mcpTools = []map[string]any{
 			"y2":          prop("integer", ""),
 			"duration_ms": prop("integer", "Coordinate swipe duration (default 300, max 3000)."),
 			"return_tree": returnTreeProp,
+			"display_id":  displayIdProp,
 		}),
 	},
 	{
@@ -147,10 +156,12 @@ var mcpTools = []map[string]any{
 	},
 	{
 		"name":        "phone_global_action",
-		"description": "System action: back, home, recents, notifications (open the shade) or wake. wake reports honestly whether the screen came on and cannot unlock a locked phone.",
+		"description": "System action: back, home, recents, notifications (open the shade) or wake. wake reports honestly whether the screen came on and cannot unlock a locked phone. With display_id targeting a virtual display, injects key events (back, home, recents, or key_code) into the virtual display without affecting the real screen.",
 		"inputSchema": schema([]string{"action"}, map[string]any{
 			"action":      enumProp("", "back", "home", "recents", "notifications", "wake"),
+			"key_code":    prop("integer", "Optional Android KeyEvent keycode for virtual display only (e.g. 4=BACK, 3=HOME, 66=ENTER, 67=DEL). Overrides action when display_id targets a virtual display."),
 			"return_tree": returnTreeProp,
+			"display_id":  displayIdProp,
 		}),
 	},
 	{
@@ -195,5 +206,26 @@ var mcpTools = []map[string]any{
 			"operation_id":    prop("string", "Idempotency key chosen by the caller."),
 			"allow_duplicate": prop("boolean", "Send even if this exact message just went to the same conversation."),
 		}),
+	},
+	{
+		"name":        "phone_virtual_display_start",
+		"description": "Create (or recreate) a background virtual display via Shizuku and optionally launch an app on it. Does not occupy or disturb the real screen. Returns display_id and virtual display status. Refuses locked phones (device_locked), apps covered by Sensitive App Guard (blocked_app), and unavailable/unauthorized Shizuku (shizuku_not_running, shizuku_unauthorized, shizuku_not_bound). Automatically stops after idle_timeout_minutes (default 30) without virtual display tool calls.",
+		"inputSchema": schema(nil, map[string]any{
+			"package":              prop("string", "Optional Android package name to launch on the virtual display (e.g. \"com.hihonor.calculator\"). Apps covered by Sensitive App Guard are refused."),
+			"width":                prop("integer", "Virtual display width in pixels (default 720, range 240-1080)."),
+			"height":               prop("integer", "Virtual display height in pixels (default 1584, range 240-2400)."),
+			"dpi":                  prop("integer", "Virtual display density in DPI (default 320, range 120-640)."),
+			"idle_timeout_minutes": prop("integer", "Auto-stop the virtual display after this many minutes without any virtual display tool calls (default 30; 0 disables idle timeout; max 1440 / 24 hours)."),
+		}),
+	},
+	{
+		"name":        "phone_virtual_display_stop",
+		"description": "Release the active background virtual display and its frame buffer. Does not affect the real screen. Allowed even while the real screen is locked so resources can be freed safely. Fails with an explicit error if Shizuku is unavailable or unauthorized.",
+		"inputSchema": schema(nil, map[string]any{}),
+	},
+	{
+		"name":        "phone_virtual_display_status",
+		"description": "Return Shizuku connection status (shizuku_status, shizuku_connected, shizuku_uid), real_screen_locked, idle timeout state (idle_timeout_minutes, idle_remaining_seconds, stop_reason), and the current background virtual display state (active, display_id, width, height, dpi, top_package, top_activity, launched_package, has_frame, frames, sensitive_app_active, last_error). Does not occupy the real screen; reports status clearly even when locked or when Shizuku is not running or unauthorized.",
+		"inputSchema": schema(nil, map[string]any{}),
 	},
 }

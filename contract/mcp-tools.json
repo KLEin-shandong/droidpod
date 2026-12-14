@@ -15,6 +15,10 @@
         "description": "The current screen as a compact tree, one line per node: [node_id] Class \"text\" desc=\"…\" hint=\"…\" #res_id flags [left,top,right,bottom]. Labels inside a clickable row are folded into that row's line. Password values are never shown. node_ids are valid only until the next tree is returned, and every input tool returns one, so this is rarely needed right after an input.",
         "inputSchema": {
           "properties": {
+            "display_id": {
+              "description": "Target display: omitted or 0 = real screen (default); -1 = active virtual display; positive integer = specific virtual display_id (must match the active virtual display). Virtual display calls do not occupy the real screen.",
+              "type": "integer"
+            },
             "format": {
               "description": "compact (default) or json (one object per node).",
               "enum": [
@@ -40,6 +44,10 @@
         "description": "Visual fallback: a JPEG of the screen, for when the tree is empty or not enough (canvas, WebView, images). To click a point seen in the image, pass its image pixel to phone_click with coord_space:\"screenshot\".",
         "inputSchema": {
           "properties": {
+            "display_id": {
+              "description": "Target display: omitted or 0 = real screen (default); -1 = active virtual display; positive integer = specific virtual display_id (must match the active virtual display). Virtual display calls do not occupy the real screen.",
+              "type": "integer"
+            },
             "max_width": {
               "description": "Max width in pixels (default 540, max 1080).",
               "type": "integer"
@@ -64,6 +72,10 @@
                 "screenshot"
               ],
               "type": "string"
+            },
+            "display_id": {
+              "description": "Target display: omitted or 0 = real screen (default); -1 = active virtual display; positive integer = specific virtual display_id (must match the active virtual display). Virtual display calls do not occupy the real screen.",
+              "type": "integer"
             },
             "long_click": {
               "type": "boolean"
@@ -137,6 +149,10 @@
                 "right"
               ],
               "type": "string"
+            },
+            "display_id": {
+              "description": "Target display: omitted or 0 = real screen (default); -1 = active virtual display; positive integer = specific virtual display_id (must match the active virtual display). Virtual display calls do not occupy the real screen.",
+              "type": "integer"
             },
             "duration_ms": {
               "description": "Coordinate swipe duration (default 300, max 3000).",
@@ -214,7 +230,7 @@
         "name": "phone_wait"
       },
       {
-        "description": "System action: back, home, recents, notifications (open the shade) or wake. wake reports honestly whether the screen came on and cannot unlock a locked phone.",
+        "description": "System action: back, home, recents, notifications (open the shade) or wake. wake reports honestly whether the screen came on and cannot unlock a locked phone. With display_id targeting a virtual display, injects key events (back, home, recents, or key_code) into the virtual display without affecting the real screen.",
         "inputSchema": {
           "properties": {
             "action": {
@@ -226,6 +242,14 @@
                 "wake"
               ],
               "type": "string"
+            },
+            "display_id": {
+              "description": "Target display: omitted or 0 = real screen (default); -1 = active virtual display; positive integer = specific virtual display_id (must match the active virtual display). Virtual display calls do not occupy the real screen.",
+              "type": "integer"
+            },
+            "key_code": {
+              "description": "Optional Android KeyEvent keycode for virtual display only (e.g. 4=BACK, 3=HOME, 66=ENTER, 67=DEL). Overrides action when display_id targets a virtual display.",
+              "type": "integer"
             },
             "return_tree": {
               "description": "Default true: wait for the screen to settle and return the fresh tree. false returns immediately without one.",
@@ -339,6 +363,51 @@
           "type": "object"
         },
         "name": "phone_reply_notification"
+      },
+      {
+        "description": "Create (or recreate) a background virtual display via Shizuku and optionally launch an app on it. Does not occupy or disturb the real screen. Returns display_id and virtual display status. Refuses locked phones (device_locked), apps covered by Sensitive App Guard (blocked_app), and unavailable/unauthorized Shizuku (shizuku_not_running, shizuku_unauthorized, shizuku_not_bound). Automatically stops after idle_timeout_minutes (default 30) without virtual display tool calls.",
+        "inputSchema": {
+          "properties": {
+            "dpi": {
+              "description": "Virtual display density in DPI (default 320, range 120-640).",
+              "type": "integer"
+            },
+            "height": {
+              "description": "Virtual display height in pixels (default 1584, range 240-2400).",
+              "type": "integer"
+            },
+            "idle_timeout_minutes": {
+              "description": "Auto-stop the virtual display after this many minutes without any virtual display tool calls (default 30; 0 disables idle timeout; max 1440 / 24 hours).",
+              "type": "integer"
+            },
+            "package": {
+              "description": "Optional Android package name to launch on the virtual display (e.g. \"com.hihonor.calculator\"). Apps covered by Sensitive App Guard are refused.",
+              "type": "string"
+            },
+            "width": {
+              "description": "Virtual display width in pixels (default 720, range 240-1080).",
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "name": "phone_virtual_display_start"
+      },
+      {
+        "description": "Release the active background virtual display and its frame buffer. Does not affect the real screen. Allowed even while the real screen is locked so resources can be freed safely. Fails with an explicit error if Shizuku is unavailable or unauthorized.",
+        "inputSchema": {
+          "properties": {},
+          "type": "object"
+        },
+        "name": "phone_virtual_display_stop"
+      },
+      {
+        "description": "Return Shizuku connection status (shizuku_status, shizuku_connected, shizuku_uid), real_screen_locked, idle timeout state (idle_timeout_minutes, idle_remaining_seconds, stop_reason), and the current background virtual display state (active, display_id, width, height, dpi, top_package, top_activity, launched_package, has_frame, frames, sensitive_app_active, last_error). Does not occupy the real screen; reports status clearly even when locked or when Shizuku is not running or unauthorized.",
+        "inputSchema": {
+          "properties": {},
+          "type": "object"
+        },
+        "name": "phone_virtual_display_status"
       }
     ]
   }

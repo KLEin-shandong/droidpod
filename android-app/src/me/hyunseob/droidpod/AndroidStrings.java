@@ -1,6 +1,7 @@
 package me.hyunseob.droidpod;
 
 import android.content.Context;
+import me.hyunseob.droidpod.vd.R;
 
 /**
  * {@link UiStrings} backed by Android's compiled resources, so {@link MainUi},
@@ -128,6 +129,11 @@ final class AndroidStrings implements UiStrings {
             case ALERT_KEY_EXPIRING_TITLE: return R.string.alert_key_expiring_title;
             case ALERT_KEY_EXPIRING_24H: return R.string.alert_key_expiring_24h;
             case ALERT_BG_KILL_TITLE: return R.string.alert_bg_kill_title;
+            case ALERT_ACCESSIBILITY_TITLE: return R.string.alert_accessibility_title;
+            case ALERT_ACCESSIBILITY_BODY: return R.string.alert_accessibility_body;
+            case STATUS_ACCESSIBILITY_CONNECTED: return R.string.status_accessibility_connected;
+            case STATUS_ACCESSIBILITY_DISCONNECTED: return R.string.status_accessibility_disconnected;
+            case ACTION_OPEN_ACCESSIBILITY: return R.string.action_open_accessibility;
             case NOTICE_BG_KILL_LOW_MEMORY: return R.string.notice_bg_kill_low_memory;
             case NOTICE_BG_KILL_GENERIC: return R.string.notice_bg_kill_generic;
         }

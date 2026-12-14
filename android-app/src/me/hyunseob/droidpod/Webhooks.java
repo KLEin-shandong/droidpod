@@ -1,6 +1,7 @@
 package me.hyunseob.droidpod;
 
 import android.content.Context;
+import me.hyunseob.droidpod.vd.R;
 import android.content.pm.PackageManager;
 import android.util.Log;
 import java.text.SimpleDateFormat;

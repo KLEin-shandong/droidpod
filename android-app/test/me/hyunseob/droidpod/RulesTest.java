@@ -123,6 +123,10 @@ final class RulesTest {
         }, true, true).body, "the last day reads as hours");
         Check.eq(null, pick(bs -> bs.tsKeyExpiringSoon = true, true, true), "expiring soon without a date says nothing");
         Check.eq("bg_kill:stopped", pick(bs -> bs.recentBackgroundKillNotice = "stopped", true, true).key, "the stop notice comes last");
+        Alerts.Alert axAlert = Alerts.pick(BridgeState.update(bs -> reset(bs)),
+                true, true, false, NOW, UiStrings.english());
+        Check.eq("accessibility_disconnected", axAlert.key, "disconnected accessibility raises a heads-up alert");
+        Check.eq("Accessibility service disconnected", axAlert.title, "with a clear title");
 
         Check.eq(-1, Alerts.daysUntilKeyExpiry(0L, NOW), "no expiry date");
         Check.eq(0, Alerts.daysUntilKeyExpiry(NOW, NOW), "expiring this second");

@@ -8,7 +8,36 @@ import (
 	"log"
 )
 
-const serverVersion = "0.7.2"
+const serverVersion = "0.7.2-vd7"
+
+// isVirtualDisplayArgs reports whether the caller asked for a virtual display
+// via a non-zero display_id (-1 for the active virtual display, or a positive
+// display id). Omitted or 0 targets the real screen.
+func isVirtualDisplayArgs(args map[string]any) bool {
+	if args == nil {
+		return false
+	}
+	raw, ok := args["display_id"]
+	if !ok || raw == nil {
+		return false
+	}
+	switch v := raw.(type) {
+	case int:
+		return v != 0
+	case int64:
+		return v != 0
+	case float64:
+		return v != 0
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n != 0
+		}
+		if f, err := v.Float64(); err == nil {
+			return f != 0
+		}
+	}
+	return true
+}
 
 func textResult(id any, text string, isError bool) map[string]any {
 	result := map[string]any{
@@ -131,11 +160,16 @@ func (a *App) handleRPC(ctx context.Context, msg map[string]any) map[string]any 
 			return errorResult(id, true, &phoneError{outcomeNotSent, "insufficient_scope",
 				"this connection was approved for " + scopeRead + " only, so it cannot use " + name})
 		}
+		if name == "phone_virtual_display_start" {
+			if err := validateVdStartArgs(args); err != nil {
+				return errorResult(id, true, &phoneError{outcomeNotSent, "invalid_args", err.Error()})
+			}
+		}
 		var leaseTTLMs int64
 		if !hasCaller {
 			caller = rpcCaller{}
 		}
-		if a.lease != nil && hasCaller && spec.screen != screenNone {
+		if a.lease != nil && hasCaller && spec.screen != screenNone && !isVirtualDisplayArgs(args) {
 			release, ttl, conflict := a.lease.acquire(caller, name, spec.screen)
 			if conflict != nil {
 				log.Printf("[MCP] tools/call %s rejected: busy (client=%s, owner=%s)", name, caller.ClientID, conflict.OwnerID)
@@ -161,18 +195,24 @@ func (a *App) handleRPC(ctx context.Context, msg map[string]any) map[string]any 
 				ScreenHeight int    `json:"screen_height"`
 				ImageWidth   int    `json:"image_width"`
 				ImageHeight  int    `json:"image_height"`
+				DisplayID    int    `json:"display_id"`
 			}
 			if err := json.Unmarshal(res, &shot); err == nil && shot.Base64 != "" {
 				if shot.MimeType == "" {
 					shot.MimeType = "image/jpeg"
 				}
-				meta := compactJSON(map[string]any{
+				metaMap := map[string]any{
 					"screen_width":  shot.ScreenWidth,
 					"screen_height": shot.ScreenHeight,
 					"image_width":   shot.ImageWidth,
 					"image_height":  shot.ImageHeight,
 					"note":          "phone_click x/y are screen pixels; pass coord_space:\"screenshot\" to use image pixels.",
-				})
+				}
+				if shot.DisplayID > 0 {
+					metaMap["display_id"] = shot.DisplayID
+					metaMap["note"] = "phone_click x/y with display_id are virtual display pixels; pass coord_space:\"screenshot\" to use image pixels."
+				}
+				meta := compactJSON(metaMap)
 				return map[string]any{
 					"jsonrpc": "2.0",
 					"id":      id,

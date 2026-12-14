@@ -73,6 +73,16 @@ final class BridgeState {
     /** The last webhook delivery in words, for the app's status line; empty before the first one. */
     final String webhookLast;
     final boolean webhookLastOk;
+    /** True while PhoneAccessibilityService is actively bound and connected. */
+    final boolean accessibilityConnected;
+    /** Wall-clock ms when PhoneAccessibilityService last disconnected, or 0 while connected/never unbound. */
+    final long accessibilityDisconnectedAt;
+    /** True while BridgeService holds its conditional partial WakeLock. */
+    final boolean wakeLockHeld;
+    /** Active MCP GET event streams reported by tsfunnel. */
+    final int mcpActiveStreams;
+    /** Last authenticated MCP activity wall-clock ms reported by tsfunnel or local RPC. */
+    final long lastMcpActivityMs;
 
     private BridgeState(Editor e) {
         funnelReady = e.funnelReady;
@@ -99,6 +109,11 @@ final class BridgeState {
         pairingFailures = e.pairingFailures;
         webhookLast = e.webhookLast;
         webhookLastOk = e.webhookLastOk;
+        accessibilityConnected = e.accessibilityConnected;
+        accessibilityDisconnectedAt = e.accessibilityDisconnectedAt;
+        wakeLockHeld = e.wakeLockHeld;
+        mcpActiveStreams = e.mcpActiveStreams;
+        lastMcpActivityMs = e.lastMcpActivityMs;
     }
 
     /** A working copy that an {@link #update} changes before it becomes the next state. */
@@ -127,6 +142,11 @@ final class BridgeState {
         int pairingFailures = 0;
         String webhookLast = "";
         boolean webhookLastOk = true;
+        boolean accessibilityConnected = false;
+        long accessibilityDisconnectedAt = 0L;
+        boolean wakeLockHeld = false;
+        int mcpActiveStreams = 0;
+        long lastMcpActivityMs = 0L;
 
         private Editor() {
         }
@@ -156,6 +176,11 @@ final class BridgeState {
             pairingFailures = s.pairingFailures;
             webhookLast = s.webhookLast;
             webhookLastOk = s.webhookLastOk;
+            accessibilityConnected = s.accessibilityConnected;
+            accessibilityDisconnectedAt = s.accessibilityDisconnectedAt;
+            wakeLockHeld = s.wakeLockHeld;
+            mcpActiveStreams = s.mcpActiveStreams;
+            lastMcpActivityMs = s.lastMcpActivityMs;
         }
     }
 

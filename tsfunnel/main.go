@@ -103,6 +103,23 @@ type App struct {
 	lease    *screenLease
 	net      *networkManager
 	watchdog atomic.Pointer[tsWatchdog]
+
+	// MCP activity telemetry exported on /control/status so BridgeService can
+	// hold its conditional PARTIAL_WAKE_LOCK while MCP clients are active and
+	// release it when idle.
+	activeMCPStreams  atomic.Int32
+	lastMCPActivityMs atomic.Int64
+}
+
+func (a *App) noteMCPActivity() {
+	if a == nil {
+		return
+	}
+	nowFn := a.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	a.lastMCPActivityMs.Store(nowFn().UnixMilli())
 }
 
 func randomB64(n int) string {

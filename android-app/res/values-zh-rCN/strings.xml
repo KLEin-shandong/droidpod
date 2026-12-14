@@ -147,6 +147,8 @@
 
     <string name="guard_title">保护敏感应用</string>
     <string name="guard_desc">阻止访问银行、双重验证器、密码管理器和钱包应用</string>
+    <string name="keep_screen_on_title">操控期间保持亮屏</string>
+    <string name="keep_screen_on_detail">每次操控后将已解锁的屏幕保持常亮最多 30 秒。仅读取操作不会延长时间，暂停后立即释放。</string>
     <string name="overlay_title">操控指示器</string>
     <string name="overlay_desc">智能体操控期间显示发光的屏幕边框、状态标签，以及滑向每次点按和滑动位置的光标。输入会等待光标最多 0.3 秒。</string>
     <string name="overlay_controlling">%1$s 正在操控</string>
@@ -280,4 +282,37 @@
         <item quantity="other">将在 %1$d 天后过期。请在 Tailscale 管理控制台中禁用密钥过期。</item>
     </plurals>
     <string name="alert_bg_kill_title">DroidPod 已被 Android 停止</string>
+    <string name="alert_accessibility_title">无障碍服务已断开</string>
+    <string name="alert_accessibility_body">DroidPod 无障碍服务已断开，请前往「设置 &gt; 无障碍」重新开启。</string>
+    <string name="status_accessibility_connected">无障碍服务：已连接</string>
+    <string name="status_accessibility_disconnected">无障碍服务：已断开 — 请前往设置重新开启</string>
+    <string name="action_open_accessibility">前往无障碍设置</string>
+
+    <!-- Shizuku (Virtual Display) -->
+    <string name="shizuku_title">Shizuku</string>
+    <string name="shizuku_status_not_running">未运行</string>
+    <string name="shizuku_status_unsupported">版本过低（需要 v11+）</string>
+    <string name="shizuku_status_unauthorized">未授权</string>
+    <string name="shizuku_status_binding">正在绑定 UserService…</string>
+    <string name="shizuku_status_bound">已连接（uid=%1$d）</string>
+    <string name="shizuku_status_error">错误：%1$s</string>
+    <string name="shizuku_action_authorize">授权 Shizuku</string>
+    <string name="shizuku_action_retry">重试</string>
+    <string name="shizuku_action_authorized">已授权</string>
+    <string name="vd_action_launch_calculator">虚拟屏启动计算器</string>
+    <string name="vd_action_stop">停止虚拟屏</string>
+    <string name="vd_status_inactive">虚拟屏：未运行</string>
+    <string name="vd_status_working">虚拟屏：处理中…</string>
+    <string name="vd_status_active">虚拟屏 #%1$d（%2$dx%3$d）· 顶层：%4$s</string>
+    <string name="vd_status_active_error">虚拟屏 #%1$d（%2$dx%3$d）· 错误：%4$s</string>
+    <string name="vd_status_error">虚拟屏错误：%1$s</string>
+    <string name="vd_top_unknown">未知</string>
+    <string name="vd_action_refresh">刷新画面</string>
+    <string name="vd_action_back">返回</string>
+    <string name="vd_preview_cd">虚拟屏画面预览</string>
+    <string name="vd_preview_hint">点击预览画面即可操作虚拟屏（每 1 秒自动刷新）</string>
+    <string name="vd_preview_tapped">已点击（%1$d, %2$d）</string>
+    <string name="vd_preview_back_sent">已发送返回键</string>
+    <string name="vd_preview_no_frame">暂无画面：%1$s</string>
+    <string name="vd_preview_input_error">输入失败：%1$s</string>
 </resources>

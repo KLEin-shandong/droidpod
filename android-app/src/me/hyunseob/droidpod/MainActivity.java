@@ -16,6 +16,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.Typeface;
@@ -34,7 +35,10 @@ import android.provider.Settings;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.inputmethod.EditorInfo;
@@ -42,6 +46,7 @@ import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -55,6 +60,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import me.hyunseob.droidpod.vd.R;
+import me.hyunseob.droidpod.vd.ShizukuBridge;
+import me.hyunseob.droidpod.vd.VdUserService;
 
 public class MainActivity extends Activity {
     // Palette tokens shared with tsfunnel/authorize.go (Canon utility standard).
@@ -87,9 +95,17 @@ public class MainActivity extends Activity {
     private static final int MAX_CONTENT_DP = 600;
 
     private static final int REQ_NOTIFICATIONS = 1001;
+    private static final long VD_REFRESH_INTERVAL_MS = 1000L;
+    private static final long VD_POST_ACTION_REFRESH_MS = 300L;
+    private static final int VD_PREVIEW_MAX_HEIGHT_DP = 440;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private int refreshTick;
+    private boolean activityResumed = false;
+    private boolean vdAutoRefreshScheduled = false;
+    private boolean vdFrameInFlight = false;
+    private boolean vdFramePendingFollowUp = false;
+    private boolean vdPostActionAlsoRefreshStatus = false;
     private final Runnable refresher = new Runnable() {
         @Override
         public void run() {
@@ -97,6 +113,27 @@ public class MainActivity extends Activity {
             if (refreshTick++ % 3 == 0) ControlClient.pollControl(MainActivity.this);
             updateUi();
             handler.postDelayed(this, 1000);
+        }
+    };
+    private final Runnable vdFrameRefresher = new Runnable() {
+        @Override
+        public void run() {
+            vdAutoRefreshScheduled = false;
+            if (!shouldAutoRefreshVdPreview()) return;
+            requestVdFrame(false);
+            scheduleNextVdFrameRefresh();
+        }
+    };
+    private final Runnable vdPostActionRefresh = new Runnable() {
+        @Override
+        public void run() {
+            boolean refreshStatus = vdPostActionAlsoRefreshStatus;
+            vdPostActionAlsoRefreshStatus = false;
+            if (!shouldAutoRefreshVdPreview()) return;
+            if (refreshStatus) {
+                ShizukuBridge.getInstance().refreshVirtualDisplayStatus();
+            }
+            requestVdFrame(false, true);
         }
     };
 
@@ -115,6 +152,25 @@ public class MainActivity extends Activity {
     private LinearLayout setupContainer;
     private LinearLayout homeContainer;
     private LinearLayout settingsContainer;
+    private LinearLayout shizukuBar;
+    private TextView shizukuStatusText;
+    private Button shizukuActionBtn;
+    private TextView vdStatusText;
+    private Button vdLaunchCalcBtn;
+    private Button vdStopBtn;
+    private LinearLayout vdPreviewSection;
+    private Button vdRefreshBtn;
+    private Button vdBackBtn;
+    private FrameLayout vdPreviewFrame;
+    private ImageView vdPreviewView;
+    private TextView vdPreviewHintText;
+    private Bitmap vdPreviewBitmap;
+    private int vdPreviewAspectW = VdUserService.DEFAULT_WIDTH;
+    private int vdPreviewAspectH = VdUserService.DEFAULT_HEIGHT;
+    private float vdTouchDownX;
+    private float vdTouchDownY;
+    private final ShizukuBridge.Listener shizukuListener = this::updateShizukuUi;
+    private final ShizukuBridge.VdListener vdListener = this::updateVdUi;
 
     // First-run Setup views
     private TextView setupProgressText;
@@ -129,6 +185,8 @@ public class MainActivity extends Activity {
     private TextView statusTitle;
     private TextView statusDetail;
     private Button statusActionBtn;
+    private TextView statusAccessibilityText;
+    private Button statusAccessibilityBtn;
     private LinearLayout warningBanner;
     private TextView warningText;
     private Button warningActionBtn;
@@ -227,6 +285,9 @@ public class MainActivity extends Activity {
 
         contentColumn.addView(buildTopBar());
 
+        shizukuBar = buildShizukuBar();
+        contentColumn.addView(shizukuBar, topMargin(12));
+
         setupContainer = buildSetupView();
         homeContainer = buildHomeView();
         settingsContainer = buildSettingsView();
@@ -242,11 +303,19 @@ public class MainActivity extends Activity {
         setContentView(scroll);
         handleIncomingIntent(getIntent());
         BridgeService.ensureStarted(this);
+        ShizukuBridge.getInstance().init(this);
+        ShizukuBridge.getInstance().addListener(shizukuListener);
+        ShizukuBridge.getInstance().addVdListener(vdListener);
         updateUi();
     }
 
     @Override
     protected void onDestroy() {
+        activityResumed = false;
+        stopVdPreviewAutoRefresh();
+        clearVdPreviewBitmap();
+        ShizukuBridge.getInstance().removeListener(shizukuListener);
+        ShizukuBridge.getInstance().removeVdListener(vdListener);
         if (pendingSetupDialog != null) pendingSetupDialog.dismiss();
         super.onDestroy();
         syncBackCallback(false);
@@ -334,6 +403,438 @@ public class MainActivity extends Activity {
         updateUi();
     }
 
+    // ---- Shizuku Status Bar ----------------------------------------------
+
+    private LinearLayout buildShizukuBar() {
+        LinearLayout bar = card();
+        bar.setPadding(dp(16), dp(12), dp(16), dp(12));
+        shizukuStatusText = text(getString(R.string.shizuku_status_not_running), 13, TEXT_DIM, false);
+        shizukuStatusText.setLineSpacing(dp(2), 1f);
+        shizukuActionBtn = button(getString(R.string.shizuku_action_authorize), false);
+        shizukuActionBtn.setOnClickListener(v -> ShizukuBridge.getInstance().requestPermissionOrBind());
+        bar.addView(settingRow(getString(R.string.shizuku_title), shizukuStatusText, shizukuActionBtn));
+
+        addDivider(bar, 10);
+        vdStatusText = text(getString(R.string.vd_status_inactive), 13, TEXT_DIM, false);
+        vdStatusText.setLineSpacing(dp(2), 1f);
+        bar.addView(vdStatusText, topMargin(10));
+
+        LinearLayout vdBtnRow = new LinearLayout(this);
+        vdBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        vdBtnRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        vdLaunchCalcBtn = button(getString(R.string.vd_action_launch_calculator), false);
+        vdLaunchCalcBtn.setOnClickListener(v -> ShizukuBridge.getInstance().launchCalculatorOnVirtualDisplay());
+        vdBtnRow.addView(vdLaunchCalcBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        vdStopBtn = button(getString(R.string.vd_action_stop), false);
+        vdStopBtn.setOnClickListener(v -> ShizukuBridge.getInstance().releaseVirtualDisplay());
+        LinearLayout.LayoutParams stopLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stopLp.leftMargin = dp(8);
+        vdBtnRow.addView(vdStopBtn, stopLp);
+
+        bar.addView(vdBtnRow, topMargin(10));
+
+        // Virtual display preview & interactive controls (shown only while VD is active).
+        vdPreviewSection = new LinearLayout(this);
+        vdPreviewSection.setOrientation(LinearLayout.VERTICAL);
+        vdPreviewSection.setVisibility(View.GONE);
+
+        LinearLayout vdControlRow = new LinearLayout(this);
+        vdControlRow.setOrientation(LinearLayout.HORIZONTAL);
+        vdControlRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        vdRefreshBtn = button(getString(R.string.vd_action_refresh), false);
+        vdRefreshBtn.setOnClickListener(v -> {
+            ShizukuBridge.getInstance().refreshVirtualDisplayStatus();
+            requestVdFrame(true);
+        });
+        vdControlRow.addView(vdRefreshBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        vdBackBtn = button(getString(R.string.vd_action_back), false);
+        vdBackBtn.setOnClickListener(v -> sendVdBackKey());
+        LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        backLp.leftMargin = dp(8);
+        vdControlRow.addView(vdBackBtn, backLp);
+
+        vdPreviewSection.addView(vdControlRow, topMargin(8));
+
+        vdPreviewFrame = new FrameLayout(this);
+        GradientDrawable frameBg = new GradientDrawable();
+        frameBg.setColor(0xFF0D1014);
+        frameBg.setCornerRadius(dp(8));
+        frameBg.setStroke(dp(1), STROKE);
+        vdPreviewFrame.setBackground(frameBg);
+        vdPreviewFrame.setPadding(dp(1), dp(1), dp(1), dp(1));
+
+        vdPreviewView = new ImageView(this);
+        vdPreviewView.setScaleType(ImageView.ScaleType.FIT_XY);
+        vdPreviewView.setContentDescription(getString(R.string.vd_preview_cd));
+        vdPreviewView.setClickable(true);
+        final int touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
+        vdPreviewView.setOnTouchListener((v, event) -> {
+            ShizukuBridge.State st = ShizukuBridge.getInstance().getState();
+            ShizukuBridge.VdState vd = ShizukuBridge.getInstance().getVdState();
+            if (!st.isBound() || !vd.active || vd.displayId <= 0 || vd.busy) {
+                return false;
+            }
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                vdTouchDownX = event.getX();
+                vdTouchDownY = event.getY();
+                return true;
+            }
+            if (action == MotionEvent.ACTION_UP) {
+                float dx = event.getX() - vdTouchDownX;
+                float dy = event.getY() - vdTouchDownY;
+                if (Math.hypot(dx, dy) > touchSlop * 1.5f) {
+                    return false;
+                }
+                int vw = v.getWidth();
+                int vh = v.getHeight();
+                if (vw <= 0 || vh <= 0) return false;
+                int targetW = vd.width > 0 ? vd.width : VdUserService.DEFAULT_WIDTH;
+                int targetH = vd.height > 0 ? vd.height : VdUserService.DEFAULT_HEIGHT;
+                float normX = Math.max(0f, Math.min(1f, event.getX() / vw));
+                float normY = Math.max(0f, Math.min(1f, event.getY() / vh));
+                int vdX = Math.min(targetW - 1, Math.max(0, Math.round(normX * (targetW - 1))));
+                int vdY = Math.min(targetH - 1, Math.max(0, Math.round(normY * (targetH - 1))));
+                v.performClick();
+                sendVdTap(vdX, vdY);
+                return true;
+            }
+            return action == MotionEvent.ACTION_MOVE;
+        });
+
+        vdPreviewFrame.addView(vdPreviewView, computeVdPreviewLayoutParams(
+                VdUserService.DEFAULT_WIDTH, VdUserService.DEFAULT_HEIGHT));
+
+        LinearLayout.LayoutParams frameLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        frameLp.gravity = Gravity.CENTER_HORIZONTAL;
+        frameLp.topMargin = dp(10);
+        vdPreviewSection.addView(vdPreviewFrame, frameLp);
+
+        vdPreviewHintText = text(getString(R.string.vd_preview_hint), 12, TEXT_DIM, false);
+        vdPreviewHintText.setGravity(Gravity.CENTER_HORIZONTAL);
+        vdPreviewHintText.setLineSpacing(dp(2), 1f);
+        vdPreviewSection.addView(vdPreviewHintText, topMargin(6));
+
+        bar.addView(vdPreviewSection);
+        return bar;
+    }
+
+    private FrameLayout.LayoutParams computeVdPreviewLayoutParams(int aspectW, int aspectH) {
+        int safeW = aspectW > 0 ? aspectW : VdUserService.DEFAULT_WIDTH;
+        int safeH = aspectH > 0 ? aspectH : VdUserService.DEFAULT_HEIGHT;
+        int maxH = dp(VD_PREVIEW_MAX_HEIGHT_DP);
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int maxW = Math.max(dp(160), Math.min(dp(MAX_CONTENT_DP), screenW) - dp(80));
+
+        int h = maxH;
+        int w = Math.max(1, Math.round((float) h * safeW / safeH));
+        if (w > maxW) {
+            w = maxW;
+            h = Math.max(1, Math.round((float) w * safeH / safeW));
+        }
+        return new FrameLayout.LayoutParams(w, h);
+    }
+
+    private void updateVdPreviewAspect(int vdWidth, int vdHeight) {
+        if (vdPreviewView == null) return;
+        int w = vdWidth > 0 ? vdWidth : VdUserService.DEFAULT_WIDTH;
+        int h = vdHeight > 0 ? vdHeight : VdUserService.DEFAULT_HEIGHT;
+        if (w == vdPreviewAspectW && h == vdPreviewAspectH) return;
+        vdPreviewAspectW = w;
+        vdPreviewAspectH = h;
+        vdPreviewView.setLayoutParams(computeVdPreviewLayoutParams(w, h));
+    }
+
+    private boolean shouldAutoRefreshVdPreview() {
+        if (!activityResumed || isFinishing() || isDestroyed()) return false;
+        ShizukuBridge.State st = ShizukuBridge.getInstance().getState();
+        ShizukuBridge.VdState vd = ShizukuBridge.getInstance().getVdState();
+        return st.isBound() && vd.active && vd.displayId > 0 && !vd.busy;
+    }
+
+    private void syncVdPreviewAutoRefresh(boolean fetchImmediately) {
+        if (!shouldAutoRefreshVdPreview()) {
+            stopVdPreviewAutoRefresh();
+            return;
+        }
+        if (fetchImmediately) {
+            requestVdFrame(false);
+        }
+        scheduleNextVdFrameRefresh();
+    }
+
+    private void scheduleNextVdFrameRefresh() {
+        if (vdAutoRefreshScheduled || !shouldAutoRefreshVdPreview()) return;
+        vdAutoRefreshScheduled = true;
+        handler.postDelayed(vdFrameRefresher, VD_REFRESH_INTERVAL_MS);
+    }
+
+    private void stopVdPreviewAutoRefresh() {
+        handler.removeCallbacks(vdFrameRefresher);
+        handler.removeCallbacks(vdPostActionRefresh);
+        vdAutoRefreshScheduled = false;
+        vdFramePendingFollowUp = false;
+        vdPostActionAlsoRefreshStatus = false;
+    }
+
+    private void schedulePostActionVdRefresh(boolean alsoRefreshStatus) {
+        if (alsoRefreshStatus) {
+            vdPostActionAlsoRefreshStatus = true;
+        }
+        handler.removeCallbacks(vdPostActionRefresh);
+        handler.postDelayed(vdPostActionRefresh, VD_POST_ACTION_REFRESH_MS);
+    }
+
+    private void clearVdPreviewBitmap() {
+        vdPreviewBitmap = null;
+        if (vdPreviewView != null) {
+            vdPreviewView.setImageDrawable(null);
+        }
+    }
+
+    private void requestVdFrame(boolean manual) {
+        requestVdFrame(manual, manual);
+    }
+
+    private void requestVdFrame(boolean manual, boolean forceFollowUp) {
+        ShizukuBridge.State st = ShizukuBridge.getInstance().getState();
+        ShizukuBridge.VdState vd = ShizukuBridge.getInstance().getVdState();
+        if (!st.isBound() || !vd.active || vd.displayId <= 0) {
+            return;
+        }
+        if (vdFrameInFlight) {
+            if (forceFollowUp) {
+                vdFramePendingFollowUp = true;
+            }
+            return;
+        }
+        vdFrameInFlight = true;
+        ShizukuBridge.getInstance().captureFrame((jpegBytes, bitmap, error) -> {
+            vdFrameInFlight = false;
+            if (isFinishing() || isDestroyed()) return;
+            ShizukuBridge.VdState curVd = ShizukuBridge.getInstance().getVdState();
+            if (!ShizukuBridge.getInstance().getState().isBound() || !curVd.active || curVd.displayId <= 0) {
+                clearVdPreviewBitmap();
+                return;
+            }
+            if (bitmap != null) {
+                boolean firstFrame = (vdPreviewBitmap == null);
+                vdPreviewBitmap = bitmap;
+                if (vdPreviewView != null) {
+                    vdPreviewView.setImageBitmap(bitmap);
+                }
+                if (vdPreviewHintText != null && (firstFrame || manual)) {
+                    setText(vdPreviewHintText, getString(R.string.vd_preview_hint));
+                    vdPreviewHintText.setTextColor(TEXT_DIM);
+                }
+            } else if (!TextUtils.isEmpty(error) && vdPreviewHintText != null
+                    && (vdPreviewBitmap == null || manual)) {
+                setText(vdPreviewHintText, getString(R.string.vd_preview_no_frame, error));
+                vdPreviewHintText.setTextColor(AMBER_TEXT);
+            }
+            if (vdFramePendingFollowUp) {
+                vdFramePendingFollowUp = false;
+                requestVdFrame(false);
+            }
+        });
+    }
+
+    private void sendVdTap(int x, int y) {
+        if (vdPreviewHintText != null) {
+            setText(vdPreviewHintText, getString(R.string.vd_preview_tapped, x, y));
+            vdPreviewHintText.setTextColor(TEXT_DIM);
+        }
+        ShizukuBridge.getInstance().tap(x, y, (ok, error) -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (ok) {
+                schedulePostActionVdRefresh(false);
+            } else if (vdPreviewHintText != null) {
+                setText(vdPreviewHintText, getString(R.string.vd_preview_input_error, error));
+                vdPreviewHintText.setTextColor(RED);
+            }
+        });
+    }
+
+    private void sendVdBackKey() {
+        ShizukuBridge.State st = ShizukuBridge.getInstance().getState();
+        ShizukuBridge.VdState vd = ShizukuBridge.getInstance().getVdState();
+        if (!st.isBound() || !vd.active || vd.displayId <= 0 || vd.busy) return;
+        ShizukuBridge.getInstance().keyEvent(KeyEvent.KEYCODE_BACK, (ok, error) -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (ok) {
+                if (vdPreviewHintText != null) {
+                    setText(vdPreviewHintText, getString(R.string.vd_preview_back_sent));
+                    vdPreviewHintText.setTextColor(TEXT_DIM);
+                }
+                schedulePostActionVdRefresh(true);
+            } else if (vdPreviewHintText != null) {
+                setText(vdPreviewHintText, getString(R.string.vd_preview_input_error, error));
+                vdPreviewHintText.setTextColor(RED);
+            }
+        });
+    }
+
+    private void updateShizukuUi(ShizukuBridge.State st) {
+        if (shizukuStatusText == null || shizukuActionBtn == null) return;
+        if (st == null) st = ShizukuBridge.getInstance().getState();
+        switch (st.status) {
+            case BOUND:
+                setText(shizukuStatusText, getString(R.string.shizuku_status_bound, st.uid));
+                shizukuStatusText.setTextColor(GREEN_TEXT);
+                setText(shizukuActionBtn, getString(R.string.shizuku_action_authorized));
+                styleButton(shizukuActionBtn, false);
+                setEnabled(shizukuActionBtn, false);
+                break;
+            case BINDING:
+                setText(shizukuStatusText, getString(R.string.shizuku_status_binding));
+                shizukuStatusText.setTextColor(TEXT_DIM);
+                setText(shizukuActionBtn, getString(R.string.shizuku_action_authorize));
+                styleButton(shizukuActionBtn, false);
+                setEnabled(shizukuActionBtn, false);
+                break;
+            case UNAUTHORIZED:
+                setText(shizukuStatusText, getString(R.string.shizuku_status_unauthorized));
+                shizukuStatusText.setTextColor(AMBER_TEXT);
+                setText(shizukuActionBtn, getString(R.string.shizuku_action_authorize));
+                styleButton(shizukuActionBtn, true);
+                setEnabled(shizukuActionBtn, true);
+                break;
+            case UNSUPPORTED_VERSION:
+                setText(shizukuStatusText, getString(R.string.shizuku_status_unsupported));
+                shizukuStatusText.setTextColor(AMBER_TEXT);
+                setText(shizukuActionBtn, getString(R.string.shizuku_action_authorize));
+                styleButton(shizukuActionBtn, false);
+                setEnabled(shizukuActionBtn, false);
+                break;
+            case ERROR:
+                setText(shizukuStatusText, getString(R.string.shizuku_status_error, st.detail));
+                shizukuStatusText.setTextColor(RED);
+                setText(shizukuActionBtn, getString(R.string.shizuku_action_retry));
+                styleButton(shizukuActionBtn, false);
+                setEnabled(shizukuActionBtn, true);
+                break;
+            case NOT_RUNNING:
+            default:
+                setText(shizukuStatusText, getString(R.string.shizuku_status_not_running));
+                shizukuStatusText.setTextColor(TEXT_DIM);
+                setText(shizukuActionBtn, getString(R.string.shizuku_action_authorize));
+                styleButton(shizukuActionBtn, false);
+                setEnabled(shizukuActionBtn, false);
+                break;
+        }
+        updateVdUi(ShizukuBridge.getInstance().getVdState());
+    }
+
+    private void updateVdUi(ShizukuBridge.VdState vd) {
+        if (vdStatusText == null || vdLaunchCalcBtn == null || vdStopBtn == null) return;
+        if (vd == null) vd = ShizukuBridge.getInstance().getVdState();
+        boolean bound = ShizukuBridge.getInstance().getState().isBound();
+
+        if (!bound) {
+            setText(vdStatusText, getString(R.string.vd_status_inactive));
+            vdStatusText.setTextColor(TEXT_DIM);
+            styleButton(vdLaunchCalcBtn, false);
+            setEnabled(vdLaunchCalcBtn, false);
+            styleButton(vdStopBtn, false);
+            setEnabled(vdStopBtn, false);
+            updateVdPreviewSection(false, false, vd);
+            return;
+        }
+
+        if (vd.busy) {
+            setText(vdStatusText, getString(R.string.vd_status_working));
+            vdStatusText.setTextColor(TEXT_DIM);
+            styleButton(vdLaunchCalcBtn, false);
+            setEnabled(vdLaunchCalcBtn, false);
+            styleButton(vdStopBtn, false);
+            setEnabled(vdStopBtn, false);
+            updateVdPreviewSection(vd.active && vd.displayId > 0, false, vd);
+            return;
+        }
+
+        if (!vd.error.isEmpty()) {
+            boolean active = vd.active && vd.displayId > 0;
+            if (active) {
+                setText(vdStatusText, getString(R.string.vd_status_active_error,
+                        vd.displayId, vd.width, vd.height, vd.error));
+            } else {
+                setText(vdStatusText, getString(R.string.vd_status_error, vd.error));
+            }
+            vdStatusText.setTextColor(RED);
+            styleButton(vdLaunchCalcBtn, true);
+            setEnabled(vdLaunchCalcBtn, true);
+            styleButton(vdStopBtn, false);
+            setEnabled(vdStopBtn, active);
+            updateVdPreviewSection(active, active, vd);
+            return;
+        }
+
+        if (vd.active && vd.displayId > 0) {
+            String top = !vd.topPackage.isEmpty()
+                    ? vd.topPackage
+                    : getString(R.string.vd_top_unknown);
+            setText(vdStatusText, getString(R.string.vd_status_active,
+                    vd.displayId, vd.width, vd.height, top));
+            vdStatusText.setTextColor(GREEN_TEXT);
+            styleButton(vdLaunchCalcBtn, false);
+            setEnabled(vdLaunchCalcBtn, true);
+            styleButton(vdStopBtn, false);
+            setEnabled(vdStopBtn, true);
+            updateVdPreviewSection(true, true, vd);
+            return;
+        }
+
+        setText(vdStatusText, getString(R.string.vd_status_inactive));
+        vdStatusText.setTextColor(TEXT_DIM);
+        styleButton(vdLaunchCalcBtn, true);
+        setEnabled(vdLaunchCalcBtn, true);
+        styleButton(vdStopBtn, false);
+        setEnabled(vdStopBtn, false);
+        updateVdPreviewSection(false, false, vd);
+    }
+
+    private void updateVdPreviewSection(boolean visible, boolean interactive, ShizukuBridge.VdState vd) {
+        if (vdPreviewSection == null) return;
+        if (!visible) {
+            stopVdPreviewAutoRefresh();
+            clearVdPreviewBitmap();
+            vdPreviewSection.setVisibility(View.GONE);
+            if (vdRefreshBtn != null) setEnabled(vdRefreshBtn, false);
+            if (vdBackBtn != null) setEnabled(vdBackBtn, false);
+            if (vdPreviewHintText != null) {
+                setText(vdPreviewHintText, getString(R.string.vd_preview_hint));
+                vdPreviewHintText.setTextColor(TEXT_DIM);
+            }
+            return;
+        }
+
+        boolean wasHidden = (vdPreviewSection.getVisibility() != View.VISIBLE);
+        vdPreviewSection.setVisibility(View.VISIBLE);
+        if (vd != null) {
+            updateVdPreviewAspect(vd.width, vd.height);
+        }
+        if (vdRefreshBtn != null) {
+            styleButton(vdRefreshBtn, false);
+            setEnabled(vdRefreshBtn, interactive);
+        }
+        if (vdBackBtn != null) {
+            styleButton(vdBackBtn, false);
+            setEnabled(vdBackBtn, interactive);
+        }
+
+        if (interactive) {
+            syncVdPreviewAutoRefresh(wasHidden || vdPreviewBitmap == null);
+        } else {
+            stopVdPreviewAutoRefresh();
+        }
+    }
+
     // ---- First-Run Setup View --------------------------------------------
 
     private LinearLayout buildSetupView() {
@@ -405,9 +906,12 @@ public class MainActivity extends Activity {
 
         // 1) Status Hero Banner
         statusBanner = new LinearLayout(this);
-        statusBanner.setOrientation(LinearLayout.HORIZONTAL);
-        statusBanner.setGravity(Gravity.CENTER_VERTICAL);
+        statusBanner.setOrientation(LinearLayout.VERTICAL);
         statusBanner.setPadding(dp(18), dp(16), dp(18), dp(16));
+
+        LinearLayout statusTopRow = new LinearLayout(this);
+        statusTopRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusTopRow.setGravity(Gravity.CENTER_VERTICAL);
 
         LinearLayout statusCol = new LinearLayout(this);
         statusCol.setOrientation(LinearLayout.VERTICAL);
@@ -439,10 +943,27 @@ public class MainActivity extends Activity {
         statusCol.addView(statusDetail, topMargin(3));
 
         statusActionBtn = button(getString(R.string.action_pause), false);
-        statusBanner.addView(statusCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        statusTopRow.addView(statusCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         LinearLayout.LayoutParams alp = wrap();
         alp.leftMargin = dp(12);
-        statusBanner.addView(statusActionBtn, alp);
+        statusTopRow.addView(statusActionBtn, alp);
+        statusBanner.addView(statusTopRow);
+
+        // Accessibility connection status line + 1-tap Settings shortcut when disconnected
+        LinearLayout statusAccessibilityRow = new LinearLayout(this);
+        statusAccessibilityRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusAccessibilityRow.setGravity(Gravity.CENTER_VERTICAL);
+        statusAccessibilityText = text("", 12, GREEN_TEXT, true);
+        statusAccessibilityText.setLineSpacing(dp(2), 1f);
+        statusAccessibilityBtn = button(getString(R.string.action_open_accessibility), true);
+        statusAccessibilityBtn.setVisibility(View.GONE);
+        statusAccessibilityRow.addView(statusAccessibilityText,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams axBtnLp = wrap();
+        axBtnLp.leftMargin = dp(10);
+        statusAccessibilityRow.addView(statusAccessibilityBtn, axBtnLp);
+        statusBanner.addView(statusAccessibilityRow, topMargin(10));
+
         container.addView(statusBanner);
 
         // 2) Inline Warning Banner (shown only if a permission/service drops after setup)
@@ -818,7 +1339,7 @@ public class MainActivity extends Activity {
         in.paused = Prefs.isPaused(this);
 
         in.notifOk = notificationsAllowed();
-        in.accessOk = PhoneAccessibilityService.instance != null;
+        in.accessOk = PhoneAccessibilityService.isConnected();
         in.listenerOk = NotificationBridgeService.instance != null;
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         in.batteryOk = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
@@ -843,6 +1364,8 @@ public class MainActivity extends Activity {
 
     /** Draws what {@link MainUi} worked out. */
     private void render(MainUi ui) {
+        shizukuBar.setVisibility(ui.activeTab == TAB_HOME ? View.VISIBLE : View.GONE);
+        updateShizukuUi(ShizukuBridge.getInstance().getState());
         setupContainer.setVisibility(ui.showFirstRunSetup ? View.VISIBLE : View.GONE);
         homeContainer.setVisibility(ui.activeTab == TAB_HOME && !ui.showFirstRunSetup ? View.VISIBLE : View.GONE);
         settingsContainer.setVisibility(ui.activeTab == TAB_SETTINGS ? View.VISIBLE : View.GONE);
@@ -888,6 +1411,19 @@ public class MainActivity extends Activity {
         styleButton(statusActionBtn, ui.statusPrimary);
         Runnable statusRun = runner(ui.statusRun);
         statusActionBtn.setOnClickListener(v -> statusRun.run());
+
+        setText(statusAccessibilityText, ui.statusAccessibilityText);
+        statusAccessibilityText.setTextColor(textOf(ui.statusAccessibilityTone));
+        if (ui.statusAccessibilityActionVisible) {
+            statusAccessibilityBtn.setVisibility(View.VISIBLE);
+            setText(statusAccessibilityBtn, ui.statusAccessibilityAction);
+            Runnable axRun = runner(ui.statusAccessibilityRun);
+            statusAccessibilityBtn.setOnClickListener(v -> {
+                if (axRun != null) axRun.run();
+            });
+        } else {
+            statusAccessibilityBtn.setVisibility(View.GONE);
+        }
 
         // Home warning banner when a permission drops, Tailscale key expiry is
         // close, or Android killed the app.
@@ -985,6 +1521,8 @@ public class MainActivity extends Activity {
                     checksExpanded = true;
                     selectTab(TAB_SETTINGS);
                 };
+            case OPEN_ACCESSIBILITY_SETTINGS:
+                return () -> open(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS), null);
             case DISMISS_KILL_NOTICE:
                 return () -> {
                     BridgeService.dismissBackgroundKillNotice(this);
@@ -1048,9 +1586,9 @@ public class MainActivity extends Activity {
     private String appVersionName() {
         try {
             String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-            return TextUtils.isEmpty(v) ? "0.7.2" : v;
+            return TextUtils.isEmpty(v) ? "0.7.2-vd7" : v;
         } catch (Exception e) {
-            return "0.7.2";
+            return "0.7.2-vd7";
         }
     }
 
@@ -1431,15 +1969,23 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        activityResumed = true;
         if (!BridgeState.get().serviceRunning) BridgeService.ensureStarted(this);
         BridgeService.refreshPowerAndDataState(this);
         BridgeService.refreshAlertNotification(this);
+        ShizukuBridge.getInstance().refresh();
+        if (ShizukuBridge.getInstance().getState().isBound()) {
+            ShizukuBridge.getInstance().refreshVirtualDisplayStatus();
+        }
+        syncVdPreviewAutoRefresh(true);
         handler.post(refresher);
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        activityResumed = false;
+        stopVdPreviewAutoRefresh();
         handler.removeCallbacks(refresher);
     }
 

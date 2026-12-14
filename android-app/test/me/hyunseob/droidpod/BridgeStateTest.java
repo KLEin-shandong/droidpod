@@ -57,6 +57,24 @@ final class BridgeStateTest {
             bs.funnelReady = false;
             bs.pairingFailures = 0;
             bs.pairingLockedUntilElapsed = 0L;
+            bs.accessibilityConnected = true;
+            bs.accessibilityDisconnectedAt = 0L;
+            bs.wakeLockHeld = true;
+            bs.mcpActiveStreams = 2;
+            bs.lastMcpActivityMs = 123456L;
         });
+        BridgeState ka = BridgeState.get();
+        Check.that(ka.accessibilityConnected && ka.wakeLockHeld, "keep-alive flags stored atomically");
+        Check.eq(2, ka.mcpActiveStreams, "active MCP stream count stored");
+        Check.eq(123456L, ka.lastMcpActivityMs, "last MCP activity timestamp stored");
+        BridgeState.update(bs -> {
+            bs.accessibilityConnected = false;
+            bs.accessibilityDisconnectedAt = 999999L;
+            bs.wakeLockHeld = false;
+            bs.mcpActiveStreams = 0;
+            bs.lastMcpActivityMs = 0L;
+        });
+        Check.that(!BridgeState.get().accessibilityConnected, "accessibility disconnect recorded");
+        Check.eq(999999L, BridgeState.get().accessibilityDisconnectedAt, "disconnect timestamp recorded");
     }
 }

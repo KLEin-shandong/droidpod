@@ -47,6 +47,10 @@ type controlStatus struct {
 	// Tailscale is the live node health (online state, key expiry, runtime
 	// auth URL) once tsnet.Up has finished.
 	Tailscale *tailscaleHealth `json:"tailscale,omitempty"`
+	// MCPActiveStreams counts currently open GET /mcp event streams.
+	MCPActiveStreams int32 `json:"mcp_active_streams"`
+	// LastMCPActivityMs is the Unix millisecond timestamp of the last authenticated MCP activity.
+	LastMCPActivityMs int64 `json:"last_mcp_activity_ms"`
 }
 
 type controlPairing struct {
@@ -78,11 +82,13 @@ func (a *App) controlStatus() controlStatus {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	st := controlStatus{
-		TokenCount:      len(a.state.Tokens),
-		RegisteredCount: len(a.state.Clients),
-		Clients:         []controlClient{},
-		Paused:          a.isPaused(),
-		Webhook:         a.webhooks.snapshot(),
+		TokenCount:        len(a.state.Tokens),
+		RegisteredCount:   len(a.state.Clients),
+		Clients:           []controlClient{},
+		Paused:            a.isPaused(),
+		Webhook:           a.webhooks.snapshot(),
+		MCPActiveStreams:  a.activeMCPStreams.Load(),
+		LastMCPActivityMs: a.lastMCPActivityMs.Load(),
 	}
 	if wd := a.watchdog.Load(); wd != nil {
 		st.Tailscale = wd.snapshot()

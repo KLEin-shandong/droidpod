@@ -1,7 +1,17 @@
 # Build outputs
 android-app/build/
 android-app/debug.keystore
+*.apk
+*.keystore
+*.jks
+*.p12
+signing/
 tsfunnel/libtsfunnel.so
+third_party/**/extracted/
+third_party/**/build/
+third_party/**/*.jar
+third_party/**/*.tmp
+third_party/shizuku/*.aar
 
 # Local state & secrets
 *.state
